@@ -65,6 +65,28 @@
 
 ---
 
+## 获取代码
+
+```bat
+git clone ssh://git@ssh.github.com:443/mudonghuang184-byte/AGC_watch.git
+```
+
+⚠️ 开发这台机器到 `github.com` 的 HTTPS 通道是**不通的**：走本地代理报 `CONNECT tunnel failed, response 502`，直连 20 秒超时。所以 `git clone https://...` 一定会失败，只能走 **SSH over 443**。
+
+首次使用加一次配置即可：
+
+```ini
+# ~/.ssh/config
+Host github-agc
+  HostName ssh.github.com
+  Port 443
+  User git
+  IdentityFile ~/.ssh/agc_watch_ed25519
+  IdentitiesOnly yes
+```
+
+公钥通过 GitHub → Settings → SSH and GPG keys 添加，之后可直接 `git clone github-agc:mudonghuang184-byte/AGC_watch.git`。
+
 ## 安装与运行
 
 要求 Windows 10/11 + Python 3.10+（OCR 用系统自带的 `Windows.Media.Ocr`，不下载模型）。
