@@ -87,6 +87,8 @@ Host github-agc
 
 公钥通过 GitHub → Settings → SSH and GPG keys 添加，之后可直接 `git clone github-agc:mudonghuang184-byte/AGC_watch.git`。
 
+完整的托管说明（密钥配置、日常命令、新机器克隆、令牌权限、报错对照表）见 [`GITHUB.md`](GITHUB.md)。
+
 ## 安装与运行
 
 要求 Windows 10/11 + Python 3.10+（OCR 用系统自带的 `Windows.Media.Ocr`，不下载模型）。
@@ -137,6 +139,7 @@ agc_watch/
 
 - `agc_config.json`：现场配置（坐标一律归一化 0~1，换分辨率不失效）
 - `DESIGN-SPEC.md`：界面设计规格（色板、间距、字号、状态映射）
+- `GITHUB.md`：代码托管说明（SSH over 443、密钥配置、常用命令、报错对照）
 - `AGC界面改版预览.html`：高保真视觉预览
 - `AGC盯屏应用技术方案.py`：技术报告生成脚本（输出 `.docx`）
 
