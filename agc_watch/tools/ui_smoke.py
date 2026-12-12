@@ -15,7 +15,8 @@
 9. 日志表分级着色；
 10. 功能测试台可构造、能立即出判定结果；
 11. 文字判据的配置在任务行与选中简介里可见；
-12. 告警弹窗点"确认并关闭"即消失，同一条异常在恢复前不再弹；
+12. 告警弹窗点"确认并关闭"即消失，同一条异常在恢复前不再弹；标题栏 X 也能关，
+    且 X 之后"确认并关闭"不失效（修"弹窗关不掉"）；
 13. 测试台里区域框可拖动，且只改本窗口、不写主配置；
 14. 报警截图墙能加载与删除（删除走回收站）；
 15. 状态判据的"与正确状态图片比对"：曝光漂移不误报、真变化才报警；
@@ -522,6 +523,26 @@ def main():
     for _ in range(5):
         app.processEvents()
     closed = not win.alarm_dlg.isVisible()
+    # 标题栏的 X 也必须真的关掉：早前 closeEvent 先清空 _ev 再交给 QDialog 的
+    # 父类实现，父类里的 reject() 落到 ack() 上发现 _ev 为空就不再 hide()，
+    # Qt 因此 ignore 掉关闭事件 —— 点一次 X 之后弹窗赖着不走，而且按钮和 Esc
+    # 也一起失效（只有下一条新告警才能解）。这里钉住 X 生效 + 之后按钮仍可用。
+    win._acked.clear()
+    win.alarm_dlg.show_alarm(ev_alarm)
+    for _ in range(3):
+        app.processEvents()
+    win.alarm_dlg.close()
+    for _ in range(3):
+        app.processEvents()
+    closed_x = not win.alarm_dlg.isVisible()
+    win._acked.clear()                        # 同一条异常再弹一次（模拟恢复后再异常）
+    win._alarm(ev_alarm)
+    for _ in range(3):
+        app.processEvents()
+    win.alarm_dlg.btn_ack.click()             # X 之后按钮不能失灵
+    for _ in range(3):
+        app.processEvents()
+    btn_after_x = not win.alarm_dlg.isVisible()
     acked_log = any(win.table.item(r, LOG_COL_TEXT) is not None
                     and '值班已确认' in win.table.item(r, LOG_COL_TEXT).text()
                     for r in range(win.table.rowCount()))
@@ -551,12 +572,14 @@ def main():
     for _ in range(3):
         app.processEvents()
     win.cfg['notify']['popup'] = False
-    ok_ack = (shown and closed and acked_log and no_repeat and re_pop and tray_pop)
+    ok_ack = (shown and closed and acked_log and no_repeat and re_pop and tray_pop
+              and closed_x and btn_after_x)
     print('[12] 告警弹窗：弹出=%s，确认后关闭=%s，日志留痕=%s，同条不再弹=%s，'
-          '恢复后再异常重弹=%s，托盘态也能弹=%s  %s'
+          '恢复后再异常重弹=%s，托盘态也能弹=%s，标题栏X能关=%s，X之后按钮仍可用=%s  %s'
           % ('是' if shown else '否', '是' if closed else '否',
              '是' if acked_log else '否', '是' if no_repeat else '否',
              '是' if re_pop else '否', '是' if tray_pop else '否',
+             '是' if closed_x else '否', '是' if btn_after_x else '否',
              'PASS' if ok_ack else 'FAIL'))
 
     # 13) 测试台里框可移动：拖动只改本窗口的临时任务，不写主配置

@@ -187,27 +187,35 @@ class AlarmDialog(QDialog):
 
     # ------------------------------------------------------------------
     def ack(self):
-        """确认：发信号 + 隐藏窗口。重复点击/与 closeEvent 竞态时只发一次。
+        """确认：先藏窗口，再（仅在还有内容时）发信号。
 
-        这里用 hide() 而不是 close()：QDialog 的 closeEvent 内部会调 reject()，
-        而 reject() 又回到 ack()，用 close() 会形成一次自调用并把窗口留在屏幕上。
+        顺序不能反，也不能依赖 _ev 是否为空来决定要不要 hide()：
+        窗口一旦不可隐藏，用户就在屏幕上再也点不掉它（下面 closeEvent 的注释）。
+        所以 hide() 无条件执行，_ev 为空只表示"没有需要回传的事件"。
         """
         ev, self._ev = self._ev, {}
-        if not ev:
-            return
         self.hide()
-        self.confirmed.emit(ev)
+        if ev:
+            self.confirmed.emit(ev)
 
     # QDialog 默认的 Esc 走 reject()，不会触发 closeEvent，这里改成同一套语义
     def reject(self):
         self.ack()
 
     def closeEvent(self, ev):
-        # 点标题栏的 X 也算确认，避免"关掉了但主窗口还以为是未阅"
-        event, self._ev = self._ev, {}
-        super(AlarmDialog, self).closeEvent(ev)
-        if event:
-            self.confirmed.emit(event)
+        """点标题栏的 X 也算确认，避免"关掉了但主窗口还以为是未阅"。
+
+        **不要调 super().closeEvent()** —— QDialog 的实现里它会在窗口可见时
+        调 reject()，而 reject() 又回头看 _ev：早前这里先清空 _ev 再交给父类，
+        父类的 reject() 落到 ack() 上发现 _ev 是空就直接返回、没 hide()，
+        于是 Qt 认为"窗口没关掉"把事件 ignore 了。表现是点一次 X 之后
+        弹窗赖在屏幕上，而且因为 _ev 已经被清空，之后「确认并关闭」和 Esc
+        也一起失效 —— 只有等下一条新告警才可能恢复。实测复现：
+        `tests_data/repro_alarm.py` 的"点X后可见"一项。
+        现在统一走 ack()（无条件 hide），然后自己 accept 事件。
+        """
+        self.ack()
+        ev.accept()
 
     def _open_shot(self):
         if self._shot and os.path.exists(self._shot):
