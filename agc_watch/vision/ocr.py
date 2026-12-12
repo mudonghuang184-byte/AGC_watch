@@ -1,15 +1,37 @@
 # -*- coding: utf-8 -*-
-"""OCR 后端：优先用 Windows 系统自带的识别引擎，装软件不额外增体积。
+"""OCR 后端：RapidOCR（PP-OCR 本地模型）优先，Windows 系统 OCR 兜底。
 
-为什么不用 rapidocr / paddleocr 那一套？
-    它们要连带 onnxruntime + 十几兆模型，装完两三百兆，一个"盯屏小工具"
-    为了认两个字背上几百兆不划算。Windows 10/11 自带的 Windows.Media.Ocr
-    在中文系统上默认就装了 zh-Hans-CN 识别器：
-        - 安装体积约 1.6 MB（只是几个 Python 绑定，不落模型）
-        - 识别在系统侧完成，本进程内存基本不增加
-        - 中文排版、拍屏摩尔纹的处理比轻量模型稳
+为什么换掉 Windows 自带 OCR（V5.2，2026-12-12）
+------------------------------------------------
+现场反馈"桌面框选像素已经很高，OCR 识别还是很差"。实测（理想渲染图，
+1920×1080 桌面、字高 14~18px、无拍屏噪点）得到两条硬数据：
 
-V4.7 起不再"一张灰度图直接喂进去"，改成多路增强 + 择优：
+    引擎           平均字符错误率   其中数字/标点区
+    Windows OCR        18.1%            28.6%
+    RapidOCR           1.4%             7.1%
+
+Windows OCR 的错不是随机错，是**成系统**的：
+    · 连字符 '-' 一律认成汉字"一"：2026-12-12 -> "2026 一 12 一 12"
+    · 冒号、小数点认成全角：15:03:22 -> "15：03：22"，120.50 -> "120，50"
+    · 数字之间插空格："1 5"、"1 20"
+这不是预处理能救的——字本身是清晰的，喂什么增强图它都这么认。
+所以 V4.7~V5.1 那套"多路增强 + 倾斜纠偏"只是把 18% 压到 16%，天花板就在引擎上。
+
+RapidOCR 用的是 PP-OCRv6 small 的检测+识别模型（onnxruntime 推理）：
+    · 模型 30MB 随 wheel 内嵌，装在 site-packages/rapidocr/models/，
+      启动只校验文件存在，**不联网**——内网机器直接可用
+    · 中文 + 数字 + 标点一次到位，实测 2026-12-12 15:03:22 / 120.50 MW 全对
+    · 代价约 95MB（onnxruntime 52 + rapidocr 32 + pillow 等），
+      对一个装在工程机上的程序可以接受；装不上时自动退回 Windows OCR
+
+为什么 rapidocr 走 rec-only（关掉检测与方向分类）
+--------------------------------------------------
+我们的输入是**用户框好的一块 ROI**，不需要"再找一遍文字在哪"。
+实测默认检测模型会把短边 98px 的条按 limit_side_len=736 拉到宽度 4200px，
+一张 560×98 的图要 15 秒——纯属白烧。关掉检测后自己按水平投影切行，
+再把整批行一次性喂给识别网络（内部 batch），单行约 200~400ms。
+
+V4.7 起不再"一张灰度图直接喂进去"，改成多路增强 + 择优（Windows OCR 路径保留）：
     同一块 ROI 先做放大与对比度整形，再派生若干候选图（灰度均衡 / 局部对比
     CLAHE / Otsu 二值化 / 自适应阈值 / 锐化 / 反色），逐路识别后按"认出多少
     有效字"打分，取最好的一路。现场最常见的两类识别失败——
@@ -25,8 +47,8 @@ V4.7 起不再"一张灰度图直接喂进去"，改成多路增强 + 择优：
     "特定文字"判据里的模板比对，而不是继续降模糊阈值。
 
 后端选择顺序（可在 status() 里看到实际用的是哪个）：
-    1. winocr     Windows.Media.Ocr，系统自带，默认
-    2. rapidocr   pip install rapidocr-onnxruntime，装了就用，不装不影响
+    1. rapidocr   PP-OCR 本地模型，默认（识别率最高的那一档）
+    2. winocr     Windows 自带，rapidocr 不可用时兜底，不装也能跑
     3. None       都没有，文字判据自动降级为"仅模板比对"
 
 对外主要暴露：status() / recognize() / recognize_ex() / match()。
@@ -41,7 +63,7 @@ import unicodedata
 import cv2
 import numpy as np
 
-_BACKEND = None        # 'winocr' / 'rapidocr' / None
+_BACKEND = None        # 'rapidocr' / 'winocr' / None
 _ENGINE = None
 _TRIED = False
 _NOTE = ''
@@ -64,7 +86,29 @@ _TILT_TRIGGER = 4.0        # 认到的有效字少于这个数才去纠偏（正
 # "命中即停"永远不成立，于是 12 路全跑完——实测 t1 那块 212×49 的区域
 # 单次 2349ms，只框一行的 212×24 更是 5046ms（放大 3.4× 造出 3604×425，
 # 系统 OCR 一路就要几百毫秒）。回放因此卡成 0.4 倍速，进度条根本推不动。
-_OCR_BUDGET_S = 0.8
+#
+# rapidocr 一路就要 200~400ms/行，预算得比 winocr 宽；但也不能无限：
+# 采样周期 T_s 通常 5~10 秒，一次判定卡超过 2 秒就会挤压下一个周期。
+_BUDGET = {'winocr': 0.8, 'rapidocr': 2.0}
+_OCR_BUDGET_S = 0.8        # 实际生效值在 backend() 里按后端改写
+
+# RapidOCR 的初始化参数。三个关键取舍：
+#   use_det=False  输入是我们框好的 ROI，不需要检测网络再找一遍文字；
+#                  有检测时短边被拉到 736，单图 15 秒（实测），关掉后 0.2~0.4 秒
+#   use_cls=False  屏幕截图不会上下颠倒，方向分类纯属多余
+#   text_score=0   低置信度的结果也交回来：要不要采信由上层（关键字匹配、
+#                  多路投票、形近字还原）判断，OCR 层先别急着扔
+# 线程数压到 2：判据跑在独立线程里，不能把 8 个核全占了让界面卡顿
+_RAPID_PARAMS = {
+    'Global.use_det': False,
+    'Global.use_cls': False,
+    'Global.text_score': 0.0,
+    'EngineConfig.onnxruntime.intra_op_num_threads': 2,
+    'Rec.rec_batch_num': 8,
+}
+# 每批送几行给识别网络。批大一点省往返，但"中途止损"的粒度会变粗：
+# 一批是不可打断的，6 行宽行就要好几秒，预算形同虚设。3 行是折中。
+_RAPID_BATCH = 3
 
 
 # ----------------------------------------------------------------------
@@ -151,44 +195,183 @@ def _winocr_recognize(engine, img):
     return (text, angle)
 
 
+def _shrink_wide(line, max_ratio=32):
+    """把过宽的行等比缩小，控制识别网络的时间步数。
+
+    rec 网络的输入高度固定 48，宽度按原图比例走。所以一行 960×20 的图
+    进去会被拉成 48 高、2300 宽，时间步两百多，一次就要一秒多——
+    整帧截图时一半的时间都花在这种"超长远行"上。
+
+    按 w/h 限一下（默认 32，即 48 高时宽度不超过 1536）能把这部分时间
+    压掉一大半。代价是字变小，所以只在真的超宽时才动，正常的 ROI
+    （472×132 里一行 472×30，比例 16）完全不会触发。
+    """
+    if line is None or getattr(line, 'size', 0) == 0:
+        return line
+    h, w = line.shape[:2]
+    if h < 1 or w / float(h) <= max_ratio:
+        return line
+    k = max_ratio * h / float(w)
+    return cv2.resize(line, (max(16, int(w * k)), max(8, int(h * k))),
+                      interpolation=cv2.INTER_AREA)
+
+
+def _split_lines(bgr, min_gap=3, max_lines=20):
+    """按水平投影把一块 ROI 切成若干"文字行"。
+
+    RapidOCR 走 rec-only（关掉检测网络），一次只认一行；整块多行塞进去
+    会被压成一行乱码（实测三行 560px 的图 CER 63.8%）。所以行要自己切。
+
+    做法是取"有前景像素的行"，相邻段之间隔够了就断一次：
+        · 阈值用前景占比而不是绝对像素数，深底/浅底都适用；
+        · 太矮的段（低于图高 1/40）当噪点丢掉，避免把一两像素的扫描线
+          也当成一行去识别（白花 200ms）；
+        · 上下各留 3px 余量：贴边的字被切掉半个会成为另一个字。
+
+    max_lines 是一道硬闸：识别是"每行 200~400ms"的开销，框住半屏切出
+    六十行就会把判据线程占住十几秒，后面的采样周期全被挤掉。
+    现场的正确做法是一块 ROI 只框一行；真的框大了就在这里截断，
+    宁可少认几行也不能让监测停摆。
+    """
+    g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+    h = g.shape[0]
+    try:
+        _, b = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    except Exception:
+        return [bgr]
+    if np.count_nonzero(b) > b.size * 0.5:      # 亮底深字：把字翻成前景
+        b = 255 - b
+    rows = (b > 0).sum(axis=1)
+    on = rows > max(1, int(g.shape[1] * 0.005))
+
+    spans, start = [], None
+    for i, v in enumerate(on):
+        if v and start is None:
+            start = i
+        elif not v and start is not None:
+            spans.append((start, i))
+            start = None
+    if start is not None:
+        spans.append((start, len(on)))
+
+    merged = []
+    for s, e in spans:
+        if merged and s - merged[-1][1] < min_gap:
+            merged[-1] = (merged[-1][0], e)
+        else:
+            merged.append((s, e))
+
+    min_h = max(6, h // 40)
+    out = []
+    for s, e in merged:
+        if e - s < min_h:
+            continue
+        out.append(bgr[max(0, s - 3):min(h, e + 3), :])
+        if len(out) >= max_lines:
+            break
+    # 一行都没切出来（纯色/整块连通）就退回整图，别返回空列表让上游崩
+    return out or [bgr]
+
+
+def warm_up():
+    """把模型和 onnxruntime session 提前建好（界面启动时调，别等第一次判定）。
+
+    首次初始化 + 一次推理实测要 3 秒左右（读模型、ORT 图优化、算子预热）。
+    这个耗时只能提前付：否则第一块区域的第一轮判定会卡 3 秒，
+    用户看到的就是"点了开始监测，半天没反应"。
+    """
+    name, fn = backend()
+    if fn is None:
+        return False
+    try:
+        fn(np.full((40, 160, 3), 255, np.uint8))
+    except Exception:
+        return False
+    return True
+
+
 def _load_rapidocr():
+    """RapidOCR（PP-OCR 本地模型）。
+
+    模型随 wheel 内嵌在 rapidocr/models/ 下，加载时只校验文件存在、不联网，
+    内网机器可以直接用。首次初始化约 200~700ms（读模型 + ORT 建 session）。
+    """
     global _NOTE
     try:
-        from rapidocr_onnxruntime import RapidOCR
-        engine = RapidOCR()
-    except Exception:
+        from rapidocr import RapidOCR
+    except Exception as exc:
+        _NOTE = '未安装 rapidocr（%s）' % exc
+        return None
+    try:
+        engine = RapidOCR(params=dict(_RAPID_PARAMS))
+    except Exception as exc:
+        _NOTE = 'RapidOCR 初始化失败（%s）' % exc
         return None
 
     def _run(img):
+        """认一块图：切行 -> 分批喂给识别网络 -> 按行拼回文本。
+
+        这里走 `recognize_txt(list)` 而不是逐行 `engine(one)`：
+        后者一次只吃一个 ndarray（list 会被当成非法输入直接返回空），
+        逐行调就是 N 次模型往返；前者内部按 rec_batch_num 分批。
+
+        分批而不是一次全塞，是为了留出"中途止损"的位置：框住半屏会切出
+        几十行，一次全塞进去就是十秒钟出不来，判据线程被占住之后的采样
+        周期全被挤掉。每批之后看一眼时间，超预算就带着已认到的行返回。
+        """
         if img is None or getattr(img, 'size', 0) == 0:
             return ('', 0.0)
         if img.ndim == 2:
             img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-        out, _ = engine(img)
-        if not out:
+        lines = _split_lines(img)
+        if not lines:
             return ('', 0.0)
-        return ('\n'.join(str(line[1]) for line in out), 0.0)
+        lines = [_shrink_wide(ln) for ln in lines]
+        txts = []
+        t0 = time.perf_counter()
+        for i in range(0, len(lines), _RAPID_BATCH):
+            batch = lines[i:i + _RAPID_BATCH]
+            try:
+                res = engine.recognize_txt(batch)
+                txts.extend(str(t) for t in (getattr(res, 'txts', None) or []) if t)
+            except Exception:
+                # 批量接口是公开方法，但版本间偶有变动；兜一层逐行调用，
+                # 宁可慢一点也不能把整块判成"读不出"。
+                for ln in batch:
+                    try:
+                        one = engine(ln)
+                        txts.extend(str(t) for t in
+                                    (getattr(one, 'txts', None) or []) if t)
+                    except Exception:
+                        continue
+            if time.perf_counter() - t0 > _OCR_BUDGET_S:
+                break
+        return ('\n'.join(txts), 0.0)
 
-    _NOTE = _NOTE or 'RapidOCR（本地模型）'
+    _NOTE = _NOTE or 'RapidOCR（PP-OCR 本地模型，离线可用）'
     return _run
 
 
 def backend():
-    """返回 (名字, 调用函数)；都不可用时 (None, None)。"""
-    global _BACKEND, _ENGINE, _TRIED
+    """返回 (名字, 调用函数)；都不可用时 (None, None)。
+
+    顺序是 rapidocr 优先：实测字符错误率 1.4% vs Windows OCR 的 18.1%，
+    不是同一个档次的识别能力。装不上（或模型文件缺失）时退回系统 OCR，
+    保证"零依赖也能跑"，只是认数字和标点会明显吃力。
+    """
+    global _BACKEND, _ENGINE, _TRIED, _OCR_BUDGET_S
     if _TRIED:
         return _BACKEND, _ENGINE
     _TRIED = True
-    _ENGINE = _load_winocr()
-    if _ENGINE is not None:
-        _BACKEND = 'winocr'
-        return _BACKEND, _ENGINE
     _ENGINE = _load_rapidocr()
     if _ENGINE is not None:
         _BACKEND = 'rapidocr'
-        return _BACKEND, _ENGINE
-    _BACKEND = None
-    return _BACKEND, None
+    else:
+        _ENGINE = _load_winocr()
+        if _ENGINE is not None:
+            _BACKEND = 'winocr'
+    _OCR_BUDGET_S = _BUDGET.get(_BACKEND, 0.8)
+    return _BACKEND, _ENGINE
 
 
 def available():
@@ -198,13 +381,17 @@ def available():
 def status():
     name, _ = backend()
     labels = {
-        'winocr': 'Windows 系统 OCR（免安装、不占体积）',
-        'rapidocr': 'RapidOCR 本地模型',
+        'rapidocr': 'RapidOCR（PP-OCR 本地模型，推荐）',
+        'winocr': 'Windows 系统 OCR（免安装，识别率较低）',
         None: '无可用 OCR 后端',
+    }
+    enhance = {
+        'rapidocr': 'RapidOCR PP-OCR（rec-only：按行切分 + 整批识别）',
+        'winocr': '多路增强（灰度/局部对比/二值化/自适应/锐化/反色）+ 倾斜纠偏',
     }
     return {'backend': name, 'label': labels.get(name, name or ''),
             'available': name is not None, 'note': _NOTE,
-            'enhance': '多路增强（灰度/局部对比/二值化/自适应/锐化/反色）+ 倾斜纠偏'}
+            'enhance': enhance.get(name, '')}
 
 
 # ----------------------------------------------------------------------
@@ -232,7 +419,15 @@ def _text_height(gray):
 
 
 def _prepare(bgr):
-    """统一基准整形：按字高放大 + 灰度（不做全局均衡）。"""
+    """统一基准整形。
+
+    rapidocr 与 winocr 的整形**不能共用**：
+        · winocr 需要按字高放大——系统引擎对 14px 的字基本无能为力，
+          放大到 60px 高才能认（这条是 V4.7 踩出来的，别动）；
+        · rapidocr 的 rec 网络输入高度固定 48，有自己的归一化，
+          预先放大反而让宽度膨胀、耗时翻倍，实测原图直接跑 CER 就是 0。
+    所以这里只按后端做"最小必要整形"。
+    """
     if bgr is None or getattr(bgr, 'size', 0) == 0:
         return None
     h, w = bgr.shape[:2]
@@ -242,6 +437,15 @@ def _prepare(bgr):
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     else:
         gray = bgr
+
+    name = _BACKEND
+    if name == 'rapidocr':
+        # 长边太大才收一下：单行超过 1600 宽时 rec 的时间步太多，几乎不涨精度。
+        if max(h, w) > _LONG_EDGE:
+            k = float(_LONG_EDGE) / max(h, w)
+            gray = cv2.resize(gray, (max(1, int(w * k)), max(1, int(h * k))),
+                              interpolation=cv2.INTER_AREA)
+        return gray
 
     # 关键：看字的高度，不看 ROI 高度。64px 的条里 14px 的字必须放到 ~60px。
     th = _text_height(gray)
@@ -338,9 +542,25 @@ def _v_sharp(g):
 def _iter_variants(base, full=True):
     """按"见效概率从高到低"派候选图。
 
-    core=True 的三路是无条件跑的（覆盖 95% 的现场情况）；其余是补充，
-    一认够就短路，避免大区域上白花时间。
+    两个后端的候选路数差一个量级，原因在引擎性质：
+        · rapidocr 是端到端模型，吃的是原始外观（自带归一化），
+          实测深底亮字、浅底深字原图直接跑就是 0 错。加增强路反而是
+          给它喂"没见过"的分布，精度不涨、时间翻几倍。
+          所以只给：原图（必跑）→ 二值化 / 反色（认不出时才补两路）。
+        · winocr 是系统引擎，对低对比度和小字很敏感，必须多路试。
+
+    第三个返回值 core 表示"无条件跑"，其余一认够就短路。
     """
+    if _BACKEND == 'rapidocr':
+        yield ('原图', base, True)
+        if not full:
+            return
+        for name, fn in (('二值化', _v_otsu), ('反色', None)):
+            img = (255 - base) if fn is None else fn(base)
+            if img is not None and getattr(img, 'size', 0):
+                yield (name, img, False)
+        return
+
     yield ('灰度', base, True)
     for name, fn in (('局部对比', _v_clahe), ('二值化', _v_otsu)):
         img = fn(base)
@@ -527,26 +747,32 @@ def recognize_ex(bgr, fast=False, keyword='', fuzzy=0.82):
         if r > best['rank']:
             best.update(text=text, rank=r, name=vname, angle=a)
 
-    # 第一遍：预处理变体（灰度/局部对比/二值化为核心三路）
+    # 第一遍：预处理变体。rapidocr 只有 3 路（原图/二值化/反色），
+    # winocr 最多 9 路，所以"跑几路算够"要按后端分开算。
+    rapid = (_BACKEND == 'rapidocr')
     full = (not fast) and (h * w <= _CORE_VARIANT_PIX)
+    # 命中关键字时最少要看过几路才敢收手：
+    #   rapidocr 第一路就极准，看过原图命中就该停，再多跑纯烧时间；
+    #   winocr 单路可信度低，历史上是"至少看 3 路再定"。
+    min_tries = 1 if rapid else 3
     for vname, img, _core in _iter_variants(base, full):
         consider(vname, img)
         # 认够就收手，不让无关键字的自检也跑满 9 路（实测 12 路要 5 秒）。
-        # 有关键字：命中即停；无关键字：核心三路已认到足够多字就停。
         if keyword:
-            if best['rank'][0] == 1 and len(rep['variants']) >= 3:
+            if best['rank'][0] == 1 and len(rep['variants']) >= min_tries:
                 break
-        elif len(rep['variants']) >= 3 and best['rank'][1] >= _ENOUGH_SCORE:
+        elif len(rep['variants']) >= min_tries and best['rank'][1] >= _ENOUGH_SCORE:
             break
         if out_of_time():
             break
 
     # 第二遍：多倍率候选。倍率与正确率没有单调关系（实测 fs18 时 1×=0.84、
     # 4×=1.00，fs14 时 1×=1.00、3×=0.71），固定单一倍率必然踩坑。
-    # 只在"还没命中"或"想再确认"时跑，命中后这几路只作对照，不追加耗时太多。
+    # rapidocr 不跑这一遍：PP-OCR 的 rec 网络内部已经把行归一到固定高度，
+    # 外面再乘倍率只会让宽度膨胀、耗时翻倍，精度不动（实测）。
     need_more = ((best['rank'][0] != 1) if keyword
                  else (best['rank'][1] < _ENOUGH_SCORE))
-    if need_more and not rep.get('budget'):
+    if not rapid and need_more and not rep.get('budget'):
         scales = (1.0, 1.6, 2.4, 3.4) if full else (1.0, 2.0)
         for k in scales:
             if abs(k - 1.0) < 0.01:

@@ -91,10 +91,10 @@ Host github-agc
 
 ## 安装与运行
 
-要求 Windows 10/11 + Python 3.10+（OCR 用系统自带的 `Windows.Media.Ocr`，不下载模型）。
+要求 Windows 10/11 + Python 3.10+。OCR 用 RapidOCR（PP-OCR 本地模型，随包内嵌、不联网下载），装不上时自动退回系统自带的 `Windows.Media.Ocr`。
 
 ```bat
-install_deps.bat      :: 建 .venv 并装依赖（约 420MB，PySide6 占九成）
+install_deps.bat      :: 建 .venv 并装依赖（约 535MB，PySide6 200 + OCR 95）
 start_gui.bat         :: 用 pythonw 启动，无控制台窗口
 ```
 
@@ -106,7 +106,11 @@ python -m venv .venv
 .venv\Scripts\python.exe -m agc_watch.gui
 ```
 
-依赖取舍：`PySide6-Essentials`（不是全量 PySide6，省 300MB）、`opencv-python-headless`（不需要 cv2 窗口）、`winrt-*` 几个绑定（约 1.5MB，调系统 OCR）。装了 `rapidocr-onnxruntime` 会自动优先用本地模型，更准但多 250MB。
+依赖取舍：`PySide6-Essentials`（不是全量 PySide6，省 300MB）、`opencv-python-headless`（不需要 cv2 窗口）、`rapidocr` + `onnxruntime`（约 95MB，OCR 主力）、`winrt-*` 几个绑定（约 1.5MB，OCR 兜底）。
+
+**内网离线部署**：把 `rapidocr` 和 `onnxruntime` 的 wheel 放进项目根的 `vendor\`，`install_deps.bat` 会优先从本地装（模型在 wheel 里，装完即可离线识别）。
+
+**为什么 OCR 换成了 RapidOCR**：Windows 系统 OCR 在 1920×1080 桌面文字上实测字符错误率 18.1%，RapidOCR 是 1.4%。系统 OCR 的错是成系统的——连字符认成汉字「一」、小数点认成全角逗号、数字间插空格，`2026-12-12 15:03:22` 会读成 `2026 一 12 一 12 1 5 ：03 ：22`，指令时间判据基本没法用。
 
 ---
 
@@ -114,8 +118,14 @@ python -m venv .venv
 
 ```bat
 .venv\Scripts\python.exe -m agc_watch.tools.selftest         :: 19 项判据自测
-.venv\Scripts\python.exe -m agc_watch.tools.ui_smoke         :: 30 项界面冒烟（约 70s）
+.venv\Scripts\python.exe -m agc_watch.tools.ui_smoke         :: 31 项界面冒烟（约 4min）
 .venv\Scripts\python.exe -m agc_watch.tools.stamp_ocr_check  :: 真实 OCR 校验（--image 现场截图.png 标定 ROI）
+```
+
+OCR 状态可以直接查：
+
+```bat
+.venv\Scripts\python.exe -c "from agc_watch.vision import ocr;print(ocr.status())"
 ```
 
 跑界面冒烟请带 `-u`（`python -u`）：Qt 线程若在退出时没停干净会硬退，stdout 缓冲随进程丢掉，看起来像"什么都没打"。

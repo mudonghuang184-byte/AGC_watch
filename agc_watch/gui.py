@@ -113,7 +113,32 @@ def main(argv=None):
     win.show()
     # server 必须持有引用，否则会被回收、管道随之关闭
     win._instance_server = _serve_single_instance(win)
+    _warm_ocr_async()
     return app.exec()
+
+
+def _warm_ocr_async():
+    """后台把 OCR 模型预热好，别让第一轮判定去付那 3 秒的初始化钱。
+
+    首次建 onnxruntime session + 一次推理实测约 3 秒（读模型、图优化、算子预热）。
+    放在这里做的好处是不占用 UI 线程，也不影响用户点"开始监测"之后的感觉；
+    预热失败不影响什么——真正调用时还有一次懒加载的机会。
+    """
+    from PySide6.QtCore import QThread
+
+    class _Warm(QThread):
+        def run(self):
+            try:
+                from .vision import ocr as ocr_mod
+                ocr_mod.warm_up()
+            except Exception:
+                pass            # 预热是纯优化，任何异常都不该冒到界面上
+
+    th = _Warm()
+    # 线程结束后自己删掉；保留引用防止被 GC（父对象是窗口，窗口在就不回收）
+    th.finished.connect(th.deleteLater)
+    th.start()
+    win._ocr_warm_thread = th
 
 
 

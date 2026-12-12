@@ -20,6 +20,11 @@ shots/
 # ---- 测试素材与大文件 ----
 tests_data/
 _backup_ui_*/
+_backup_ocr_*.py
+_tmp_*.py
+
+# ---- 内网离线安装包（wheel 放本地，几百 MB 不进仓库）----
+vendor/
 
 # ---- 本地记忆 / 会话数据 ----
 .workbuddy/
