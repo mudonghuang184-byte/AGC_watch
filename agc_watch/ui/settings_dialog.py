@@ -158,6 +158,15 @@ class SettingsDialog(QDialog):
         form.addRow('抓取间隔', self.sp_scr_interval)
         lay.addLayout(form)
 
+        self.ck_hide_self = QCheckBox('抓屏时本软件隐身（不挡住被监视的画面）')
+        self.ck_hide_self.setToolTip(
+            '开着：监测期间本软件窗口从抓屏画面里"消失"，画面露出的是它后面的'
+            '真实 AGC 内容，判据不会把自己的界面当成 AGC。\n'
+            '代价：这时用系统截图工具截本软件，会截不到它。\n'
+            '关掉：抓到的画面就是屏幕上看到的（含本软件窗口）。\n'
+            '需要 Win10 2004 及以上；老系统会自动退化成"不隐身"。')
+        lay.addWidget(self.ck_hide_self)
+
         lay.addWidget(_hint('框区域请用主界面右侧「采集 — 添加区域…」：一次可以连续框多块，'
                             '每块直接成为一个任务，改完即时生效。'))
         lay.addStretch(1)
@@ -387,11 +396,22 @@ class SettingsDialog(QDialog):
 
         self.sp_cooldown = QSpinBox()
         self.sp_cooldown.setRange(10, 3600)
+        self.sp_cooldown.setSingleStep(30)
         self.sp_cooldown.setSuffix(' 秒')
-        self.sp_cooldown.setToolTip('同一个异常一直在持续时，隔多久再提醒一次；'
-                                    '不影响监测本身，也不影响异常出现时的首次报警')
-        form.addRow('重复提醒间隔', self.sp_cooldown)
+        self.sp_cooldown.setToolTip('异常出现的那一刻立刻报警（不受这个值影响）。\n'
+                                    '之后这条异常还在持续时，隔这么久再弹一次窗、'
+                                    '再记一条日志。\n'
+                                    '调大 = 少打扰；调小 = 一直提醒到人去处理。')
+        form.addRow('下一次报警间隔', self.sp_cooldown)
         lay.addLayout(form)
+
+        self.ck_repopup = QCheckBox(
+            '同一异常未确认时，按间隔再弹一次窗（覆盖上一窗口，并提示未确认条数）')
+        self.ck_repopup.setToolTip('关掉后：只在第一次异常时弹窗，持续期间只更新顶部横幅、'
+                                   '托盘变红和日志，不再打扰。\n'
+                                   '勾上后：按上面的间隔重复弹窗，弹窗只有一个，'
+                                   '新内容覆盖旧内容，不会叠一堆窗口。')
+        lay.addWidget(self.ck_repopup)
 
         row = QHBoxLayout()
         btn_test = QPushButton('发送测试消息')
@@ -400,10 +420,6 @@ class SettingsDialog(QDialog):
         self.lbl_hook_state = _hint('')
         row.addWidget(self.lbl_hook_state, 1)
         lay.addLayout(row)
-        lay.addWidget(_hint('监测是按采样周期一直跑着的，这个间隔只决定"同一个异常还在持续"'
-                            '时多久再记一条日志、再弹一次窗：设 60 秒会反复提醒，设 900 秒'
-                            '则基本只报一次。异常一旦消失会立即记一条"恢复"，再次出现也会'
-                            '立刻报警，不受这个值影响。'))
         lay.addWidget(_hint('企业微信/钉钉群机器人的地址在群设置里添加机器人后获得。'
                             '发送走独立线程、不走本机代理，网络不通不会卡住监测。'))
         lay.addStretch(1)
@@ -526,6 +542,7 @@ class SettingsDialog(QDialog):
                              for r in (sc.get('regions') or [])]
         self._scr_hwnd = int(sc.get('hwnd', 0) or 0)
         self._scr_title = sc.get('title', '') or ''
+        self.ck_hide_self.setChecked(bool(sc.get('hide_self', True)))
         self._on_scr_mode_changed()
         if self.cmb_scr_mode.currentData() == 'window':
             self._reload_windows(keep=True)
@@ -560,6 +577,7 @@ class SettingsDialog(QDialog):
         hidx = self.cmb_hook_kind.findData(n.get('webhook_kind', 'wecom'))
         self.cmb_hook_kind.setCurrentIndex(hidx if hidx >= 0 else 0)
         self.sp_cooldown.setValue(int(n.get('cooldown', 300)))
+        self.ck_repopup.setChecked(bool(n.get('repopup', True)))
 
         st = cfg.get('store', {})
         self.ed_events.setText(st.get('dir', 'events'))
@@ -588,6 +606,7 @@ class SettingsDialog(QDialog):
         sc['mode'] = self.cmb_scr_mode.currentData() or 'full'
         sc['hwnd'] = int(getattr(self, '_scr_hwnd', 0) or 0)
         sc['title'] = getattr(self, '_scr_title', '') or ''
+        sc['hide_self'] = self.ck_hide_self.isChecked()
         # regions 不在这里改：它属于"主界面右侧「采集」"的范畴，self.cfg 是深拷贝，
         # 原样带回去即可（migrate 会补齐 id / rect 格式）。
 
@@ -618,6 +637,7 @@ class SettingsDialog(QDialog):
         n['webhook'] = self.ed_hook.text().strip()
         n['webhook_kind'] = self.cmb_hook_kind.currentData()
         n['cooldown'] = self.sp_cooldown.value()
+        n['repopup'] = self.ck_repopup.isChecked()
 
         st = cfg.setdefault('store', {})
         st['dir'] = self.ed_events.text().strip() or 'events'

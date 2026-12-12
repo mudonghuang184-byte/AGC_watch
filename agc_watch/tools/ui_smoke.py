@@ -3,7 +3,7 @@
 
     python -m agc_watch.tools.ui_smoke
 
-做二十八件事（编号与下面的 [n] 输出对应）：
+做三十一件事（编号与下面的 [n] 输出对应）：
 1. 建主窗口（多判据区域），注入判定结果后截图；
 2. 模拟拖拽新建区域 + 改名；
 3. 光标与"框选待命"：平时箭头，点按钮才十字，Esc 可退出；
@@ -33,7 +33,8 @@
 27. 右侧设置面板按模式切换：视频/整屏/多区域/窗口各只显示该显示的设置；
 28. 底部三栏与画面之间可拖动（分隔器不是钉死的高度）。
 29. 两套任务隔离：USB/视频一套、桌面一套，切换不互相覆盖，日志行标模式；
-30. 桌面虚线框：中间挖空可穿透、拖边框挪位、拖角改大小、越界被夹住。
+30. 桌面虚线框：中间挖空可穿透、拖边框挪位、拖角改大小、越界被夹住；
+31. 删任务连带删区域（框收掉、任务不复活）＋ 抓屏隐身（运行设上、停止撤掉）。
 
 注意：不要设 QT_QPA_PLATFORM=offscreen。离屏插件没有字体库，
 中文会全部渲染成方块，看起来像"界面坏了"，其实是测试环境问题。
@@ -1433,6 +1434,71 @@ def main():
              '是' if resize_ok else '否', '是' if clamp_ok else '否',
              'PASS' if ok_frame else 'FAIL'))
 
+    # 31) 从任务行删掉一条"区域任务"：区域要跟着删、屏幕上的虚线框要收掉，
+    #     之后 _sync_region_tasks（拖框/刷面板都会走）不能把任务"复活"；
+    #     外加抓屏隐身：跑着时窗口对截屏隐身、停下要撤掉。
+    from PySide6.QtWidgets import QMessageBox
+    from ..ui import selfhide
+
+    saved31 = json.loads(json.dumps(win.cfg))
+    ori_q31 = QMessageBox.question
+    try:
+        QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
+        win.cfg['source']['type'] = 'screen'
+        win.cfg['source']['screen']['mode'] = 'regions'
+        win.cfg['source']['screen']['regions'] = [
+            {'id': 'r1', 'rect': [0.1, 0.1, 0.2, 0.2]},
+            {'id': 'r2', 'rect': [0.4, 0.4, 0.2, 0.2]}]
+        win.cfg['tasks'] = [t for t in win.cfg['tasks'] if not t.get('region')]
+        win._sync_region_tasks()
+        win._refresh_capture_panel()
+        app.processEvents()
+        n_frames = win.frames.count()
+        tid1 = next(t['id'] for t in win.cfg['tasks'] if t.get('region') == 'r1')
+        win._on_removed(tid1)
+        app.processEvents()
+        regs_left = [r['id'] for r in win.cfg['source']['screen']['regions']]
+        frames_left = win.frames.count()
+        win._sync_region_tasks()      # 拖框 / 刷面板 / 切模式都会走这里
+        app.processEvents()
+        alive = [t.get('region') for t in win.cfg['tasks'] if t.get('region')]
+        del_region_ok = (regs_left == ['r2'] and frames_left == n_frames - 1
+                         and alive == ['r2'])
+    finally:
+        QMessageBox.question = ori_q31
+        win.cfg = saved31
+        win.refresh_tasks()
+        win._refresh_capture_panel()
+        win._save_cfg()
+
+    def _affinity(widget):
+        import ctypes
+        val = ctypes.c_uint32(0)
+        ok_aff = ctypes.windll.user32.GetWindowDisplayAffinity(
+            ctypes.c_void_p(int(widget.winId())), ctypes.byref(val))
+        return val.value if ok_aff else -1
+
+    if selfhide.supported():
+        hd = selfhide.SelfHider(win, interval_ms=400)
+        hd.start()
+        app.processEvents()
+        aff_on = _affinity(win)
+        hd.stop()
+        app.processEvents()
+        aff_off = _affinity(win)
+        hide_ok = (aff_on == 0x11 and aff_off == 0)
+    else:
+        # 老的 Win10（2004 以前）没有这个接口：功能自动降级，不算失败
+        aff_on = aff_off = -2
+        hide_ok = True
+
+    ok_del31 = bool(del_region_ok and hide_ok)
+    print('[31] 删任务连带删区域：区域=%s 框收到 %d 个=%s 不复活=%s ｜ '
+          '抓屏隐身：运行 0x%X→停 0x%X  %s'
+          % ('/'.join(regs_left), frames_left, '是' if frames_left == 1 else '否',
+             '是' if alive == ['r2'] else '否', aff_on, aff_off,
+             'PASS' if ok_del31 else 'FAIL'))
+
     # 收尾：把还在跑的线程停干净再退出。
     # 不这么做的话，进程退出时 Qt 会报 "QThread: Destroyed while thread is still
     # running" 并以 0xC0000409 硬退——stdout 缓冲区还没 flush，前面打印的结果
@@ -1460,6 +1526,7 @@ def main():
           and ok_tb_freeze and ok_window and ok_small_ocr
           and ok_screen_src and ok_evidence and ok_pending
           and ok_canvas and ok_panel and ok_split and ok_iso and ok_frame
+          and ok_del31
           and log_ok and hint_ok
           and red >= 1 and (bool(serious) or not os.path.exists(VIDEO)))
     print('总体：%s' % ('通过' if ok else '失败'))

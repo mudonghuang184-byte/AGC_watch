@@ -8,7 +8,9 @@
    新异常直接替换内容并置顶。
 3. **确认即移除**。点「确认并关闭」、按 Esc、点标题栏关闭按钮，三者等价：
    发 confirmed 信号 -> 关闭窗口。主窗口据此记一条"值班确认"，并把该条异常
-   标记为已阅——同一条异常（同任务同判据同级别）在恢复前不再弹第二次。
+   标记为已阅——已确认的同一条异常在恢复前不再弹第二次。
+   未确认的则按"下一次报警间隔"再弹一次：窗口复用，新内容覆盖旧的，
+   并在里面写明"当前共几条未确认"。
 """
 
 import os
@@ -84,7 +86,8 @@ class AlarmDialog(QDialog):
         self.lbl_hint.setWordWrap(True)
         self.lbl_hint.setStyleSheet('color:#8A8F98;font-size:11px;')
         self.lbl_hint.setText('点「确认并关闭」（或按 Esc）即移除本弹窗。'
-                              '异常仍在持续时只在日志和顶部横幅提示，不再反复弹窗；'
+                              '异常还在持续时，按「设置 → 通知 → 下一次报警间隔」'
+                              '到点再弹一次（新内容直接覆盖本窗口，不叠窗）；'
                               '恢复后再次异常会重新弹出。')
         lay.addWidget(self.lbl_hint)
 
@@ -108,15 +111,22 @@ class AlarmDialog(QDialog):
         lay.addLayout(row)
 
     # ------------------------------------------------------------------
-    def set_pending(self, items):
-        """告诉弹窗"还有哪些告警没确认"，让用户当场就能看到历史。"""
+    def set_pending(self, items, total=None):
+        """告诉弹窗"还有哪些告警没确认"，让用户当场就能看到历史。
+
+        items：除本条之外的其它未确认告警；total：当天未确认总条数（含本条）。
+        同一窗口被反复复用时，这行数字就是"今天到底还欠着几条没确认"。
+        """
         items = list(items or [])
-        self.btn_history.setVisible(bool(items))
-        if not items:
+        total = len(items) if total is None else int(total)
+        self.btn_history.setVisible(bool(total))
+        if not total:
             self.lbl_pending.setVisible(False)
             self.lbl_pending.setText('')
             return
-        lines = ['另有 %d 条未确认告警（在弹窗或日志里确认后才会消除）：' % len(items)]
+        head = '当前共 %d 条未确认告警%s：' % (
+            total, '（含本条）' if total > len(items) else '')
+        lines = [head]
         for it in items[:3]:
             txt = ' '.join(str(it.get('text') or '').split())
             if len(txt) > 40:
@@ -130,8 +140,11 @@ class AlarmDialog(QDialog):
 
     def show_alarm(self, event, pixmap=None):
         self._ev = dict(event or {})
-        self.lbl_title.setText('【%s】%s' % (event.get('level', '报警'),
-                                            event.get('task') or '监测任务'))
+        title = '【%s】%s' % (event.get('level', '报警'),
+                             event.get('task') or '监测任务')
+        if event.get('repeat'):
+            title += '（持续中）'
+        self.lbl_title.setText(title)
         self.lbl_meta.setText('%s　监测方式：%s'
                               % (event.get('time', ''),
                                  KIND_LABELS.get(event.get('kind'), event.get('kind', ''))))

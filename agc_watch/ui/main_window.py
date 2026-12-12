@@ -14,9 +14,9 @@ import time
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import (QAction, QColor, QFont, QIcon, QImage, QKeySequence,
-                            QPainter, QPixmap, QShortcut)
+from PySide6.QtCore import QRect, QSize, Qt, QTimer
+from PySide6.QtGui import (QAction, QColor, QFont, QImage, QKeySequence,
+                            QPixmap, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                                QComboBox, QDialog, QFileDialog, QFormLayout,
                                QGroupBox, QHBoxLayout, QHeaderView, QLabel,
@@ -40,11 +40,12 @@ from ..store import EventStore
 from . import (CHECK_SHORT, KIND_COLORS, KIND_LABELS, LEVEL_STYLE, QSS,
                state_style)
 from .alarm_dialog import AlarmDialog
-from .icon import app_icon
+from .icon import app_icon, tray_icon
 from .imaging import AspectBox
 from .preview import PreviewWidget
 from .region_wall import RegionWall
 from .screen_frame import ScreenFrames
+from .selfhide import SelfHider, supported as hide_supported
 from .settings_dialog import SettingsDialog
 from .shots_dialog import ShotsDialog
 from .side_panel import SidePanel
@@ -63,18 +64,6 @@ SCOPE_TEXT = {SCOPE_VIDEO: '视频', SCOPE_DESK: '桌面'}
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CFG_PATH = os.path.join(ROOT, 'agc_config.json')
-
-
-def dot_icon(color='#2E9E5B', size=16):
-    pm = QPixmap(size, size)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    p.setBrush(QColor(color))
-    p.setPen(Qt.NoPen)
-    p.drawEllipse(1, 1, size - 2, size - 2)
-    p.end()
-    return QIcon(pm)
 
 
 class MainWindow(QMainWindow):
@@ -122,6 +111,10 @@ class MainWindow(QMainWindow):
         self.frames.moved.connect(self._on_region_dragged)
         self.frames.removeRequested.connect(self._remove_region)
         self.frames.picked.connect(self._on_frame_picked)
+
+        # 抓屏时把自己"隐身"：本软件窗口压在监视区域上也不进画面（见 selfhide.py）
+        self.hider = SelfHider(self)
+        self._hide_warned = False
 
         self._build_ui()
         self._build_tray()
@@ -247,6 +240,18 @@ class MainWindow(QMainWindow):
         self.btn_settings.setToolTip('采集来源、判据参数、通知、系统（全局）')
         self.btn_settings.clicked.connect(self.open_settings)
         tb.addWidget(self.btn_settings)
+
+        # 桌面上的虚线边框：只在"多块区域"模式里存在（别的模式的框是软件里
+        # 画的，不在桌面上）。它原来是侧栏"采集"里的一个勾选框，侧栏一收就
+        # 找不到了，这里再给一个常驻按钮，两处状态互相同步。
+        self.btn_frames = QPushButton('隐藏边框')
+        self.btn_frames.setObjectName('flat')
+        self.btn_frames.setCheckable(True)
+        self.btn_frames.setChecked(True)
+        self.btn_frames.setToolTip('在桌面上显示/隐藏区域的虚线边框（不影响监测）')
+        self.btn_frames.toggled.connect(self._on_frames_toggled)
+        self.act_frames = tb.addWidget(self.btn_frames)
+        self.act_frames.setVisible(False)      # 只有桌面多块区域模式才出现
 
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -980,8 +985,10 @@ class MainWindow(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             self.tray = None
             return
-        self.tray = QSystemTrayIcon(dot_icon('#8A8F98', 32), self)
-        self.tray.setToolTip('AGC 盯屏守护')
+        # 托盘图标 = 应用图标 + 右下角状态点（原来只有一个纯色圆点，
+        # 托盘里挤一堆图标时根本认不出是哪个程序）
+        self.tray = QSystemTrayIcon(tray_icon('#8A8F98'), self)
+        self.tray.setToolTip('AGC 盯屏守护 · 已停止')
         menu = QMenu()
         act_show = menu.addAction('显示主界面')
         act_show.triggered.connect(self._show_normal)
@@ -1171,17 +1178,36 @@ class MainWindow(QMainWindow):
         t = self._task(tid)
         if not t:
             return
+        # 区域任务：任务框 = 那块区域，删任务必须连区域一起删。
+        # 以前只删任务不删区域，出现两个后遗症：
+        #   1. 屏幕上那道虚线框还在（框是按区域摆的），看着像没删掉；
+        #   2. 下一次 _sync_region_tasks（拖框、刷新面板、切模式都会触发）
+        #      又按区域把任务重新生成出来，任务"复活"。
+        rid = t.get('region') or None
+        tip = ('\n\n这块区域是从屏幕上框出来的，区域本身也会一起删掉'
+               '（屏幕上那道虚线框随之消失）。' if rid else '')
         if QMessageBox.question(self, '删除任务',
-                                '确定删除任务「%s」？该区域将不再监测。' % t.get('name')) \
-                != QMessageBox.Yes:
+                                '确定删除任务「%s」？该区域将不再监测。%s'
+                                % (t.get('name'), tip)) != QMessageBox.Yes:
             self.rows[tid].set_enabled(t.get('enabled', True))
             return
+        if rid:
+            sc = self.cfg.setdefault('source', {}).setdefault('screen', {})
+            sc['regions'] = [r for r in (sc.get('regions') or [])
+                             if str(r.get('id')) != str(rid)]
+            if not sc['regions'] and sc.get('mode') == 'regions':
+                # 一块不剩：退回整屏，否则 regions 模式会去抓一张空图
+                sc['mode'] = 'full'
         self.cfg['tasks'] = [x for x in self.cfg['tasks'] if x['id'] != tid]
         self.history.pop(tid, None)
         if self.selected == tid:
             mine = active_tasks(self.cfg)
             self.selected = mine[0]['id'] if mine else None
         self.refresh_tasks()
+        if rid:
+            # 重新摆桌面虚线框 + 刷新侧栏区域列表；只剩 0 块时视图会退回整幅
+            self._refresh_capture_panel()
+            self._set_view(self._view_for_context())
         self._save_cfg()
         self._push_config()
         if self.selected:
@@ -1429,7 +1455,21 @@ class MainWindow(QMainWindow):
         self.panel.set_view(self._view_for_context(
             'zoom' if self._is_zoom() else 'tiles' if self._is_tiles()
             else 'overview'))
+        self._sync_mode_buttons()
         self._sync_screen_frames()
+
+    def _sync_mode_buttons(self):
+        """工具栏里那些"只在某种采集方式下才有意义"的按钮，跟着模式显隐。"""
+        regions = (SidePanel.context_kind(self.cfg) == 'desk_regions')
+        on = bool((self.cfg.get('window') or {}).get('screen_frames', True))
+        if getattr(self, 'btn_frames', None) is not None:
+            # 先同步状态再显隐：setChecked 会触发 toggled，导致"打开界面就写一次配置"
+            self.btn_frames.blockSignals(True)
+            self.btn_frames.setChecked(on)
+            self.btn_frames.blockSignals(False)
+            self.btn_frames.setText('隐藏边框' if on else '显示边框')
+        if getattr(self, 'act_frames', None) is not None:
+            self.act_frames.setVisible(regions)
 
     # ------------------------------------------------------------------
     # 桌面上的可移动虚线框
@@ -1455,7 +1495,14 @@ class MainWindow(QMainWindow):
         self.frames.set_regions(self._screen_geo(), screen_regions(self.cfg))
 
     def _on_frames_toggled(self, on):
-        self.cfg.setdefault('window', {})['screen_frames'] = bool(on)
+        on = bool(on)
+        self.cfg.setdefault('window', {})['screen_frames'] = on
+        self.btn_frames.setText('隐藏边框' if on else '显示边框')
+        self.btn_frames.setToolTip(
+            '点一下把桌面上的虚线边框收起来（区域照常监测）' if on else
+            '点一下在桌面上显示区域边框，拖它可以直接挪区域')
+        if getattr(self, 'panel', None) is not None:
+            self.panel.set_frames(on)        # 和侧栏那个勾选框保持同步
         self._persist_window()
         self._sync_screen_frames()
         self._toast('桌面上显示区域边框' if on else '已隐藏桌面边框（区域照常监测）')
@@ -1644,6 +1691,7 @@ class MainWindow(QMainWindow):
 
         self._start_ts = time.time()
         self._tick.start()
+        self._apply_self_hide()
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
         self.act_tray_start.setEnabled(False)
@@ -1652,7 +1700,66 @@ class MainWindow(QMainWindow):
         self.frames.set_running(True)     # 桌面上的框从灰虚线变成蓝虚线
         label = replay['path'] if replay else (self.source.describe() if self.source else '')
         self.status_left.setText('状态：监测中（%s）' % os.path.basename(str(label)))
+        # 首帧还没到的那一两秒，画面区挂的是"正在接收画面"，不是"已停止"
+        self.preview.set_idle_text('正在接收画面…')
         self._refresh_badge()
+
+    def _apply_self_hide(self):
+        """桌面采集期间把本程序隐身，避免自己的窗口挡住/混进被监视画面。
+
+        只在跑着的时候隐身：平时用系统截图工具截本软件还得能截到。
+        """
+        src = self.cfg.get('source') or {}
+        sc = src.get('screen') or {}
+        want = (src.get('type') == 'screen'
+                and bool(sc.get('hide_self', True))
+                and self.worker is not None and self.worker.isRunning())
+        if not want:
+            self.hider.stop()
+            return
+        if hide_supported() and self.hider.start():
+            self._hide_warned = False
+            return
+
+        # 隐身没生效：说清楚后果，并给出"压住了哪几块"这种能落地的话，
+        # 别只丢一句"不支持"。每轮启动只提示一次（自动重启会反复走这里）。
+        self.hider.stop()
+        n = self._covered_regions()
+        if n and not self._hide_warned:
+            self._hide_warned = True
+            self._banner('本机不能让本软件对抓屏隐身（需 Win10 2004 及以上）：'
+                         '这个窗口正压着 %d 块监视区域，画面里会出现本软件自己。'
+                         '请把窗口挪开，或改用「指定窗口」采集。' % n, warn=True)
+        elif not self._hide_warned:
+            self._hide_warned = True
+            self._banner('抓屏隐身没设上（可能被系统策略限制）：'
+                         '本软件窗口压在监视区域上时仍会挡住画面。', warn=True)
+
+    def _covered_regions(self):
+        """本窗口正压住几块监视区域（只在这种"一块区域一个任务"的模式下有意义）。"""
+        try:
+            if SidePanel.context_kind(self.cfg) != 'desk_regions':
+                return 0
+            geo = self._screen_geo()
+            if geo is None or geo.width() <= 0 or geo.height() <= 0:
+                return 0
+            me = self.frameGeometry()
+            n = 0
+            for r in screen_regions(self.cfg):
+                rect = r.get('rect') or []
+                if len(rect) != 4:
+                    continue
+                box = QRect(int(geo.x() + rect[0] * geo.width()),
+                            int(geo.y() + rect[1] * geo.height()),
+                            max(1, int(rect[2] * geo.width())),
+                            max(1, int(rect[3] * geo.height())))
+                inter = box.intersected(me)
+                # 压住四分之一以上才算"挡着了"：擦边不算，否则一开就报
+                if inter.width() * inter.height() >= box.width() * box.height() * 0.25:
+                    n += 1
+            return n
+        except Exception:
+            return 0
 
     def stop(self):
         if self.worker is not None:
@@ -1669,7 +1776,24 @@ class MainWindow(QMainWindow):
             self.source = None
         self._tick.stop()
         self._start_ts = None
+        # 退出隐身：不然用系统截图工具截本软件，会截出一块"洞"
+        self.hider.stop()
         self.frames.set_running(False)
+        # 画面区回到空态（应用图标 + "已停止"）：停用之后还挂着最后一帧，
+        # 值班一眼看过去会以为画面还在走。
+        self._last_qimage = None
+        self._verdicts = {}
+        try:
+            self.preview.set_idle_text('已停止 · 点「开始监测」继续')
+            self.preview.set_frame(None)
+            self.tiles.clear()
+            self.wall.clear()
+        except Exception:
+            pass
+        for row in self.rows.values():
+            row.update_verdict(None)
+        self._reset_judge_rows()
+        self._sync_detail()
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.act_tray_start.setEnabled(True)
@@ -1687,6 +1811,7 @@ class MainWindow(QMainWindow):
     def _on_worker_finished(self):
         if self.worker is not None and not self.worker.isRunning():
             self.btn_stop.setEnabled(False)
+            self._apply_self_hide()      # 线程已经结束 -> 退出隐身
             # 回放自然结束：播放条留着，让人能回看/重新拖，但按钮回到"播放"
             if getattr(self, 'playbar', None) is not None and self.playbar.isVisible():
                 self.btn_play.setText('播放')
@@ -2025,12 +2150,17 @@ class MainWindow(QMainWindow):
             # 先登记"未确认"，再决定弹不弹窗：弹窗被直接叉掉、或用户根本没看，
             # 这条告警也要留在下面的日志表里等确认，不能跟着窗口一起消失。
             self._pending_add(ev)
+            repopup = bool((self.cfg.get('notify') or {}).get('repopup', True))
             if ev.get('repeat'):
-                # 重复提醒只更新横幅、保持托盘红色，不再弹窗/响铃/推送：
-                # 同一条故障每 5 分钟弹一次窗，值班人员很快就会把提醒当噪声关掉。
+                # 同一个异常还在持续、且已到"下一次报警间隔"：托盘转红、横幅刷新；
+                # 未确认时按设置再弹一次窗——弹窗只有一个实例，新内容直接覆盖旧的，
+                # 里面会写清"当前共几条未确认"（见 AlarmDialog.set_pending）。
                 self._set_tray_icon('#D24B4A')
-                self._banner('【持续】%s：%s' % (ev.get('task', ''), ev.get('text', '')),
-                             warn=False)
+                if not repopup:
+                    self._banner('【持续】%s：%s' % (ev.get('task', ''),
+                                                    ev.get('text', '')), warn=False)
+                    return
+                self._alarm(ev, repeat=True)
             else:
                 self._alarm(ev)
         elif level == '警告':
@@ -2120,6 +2250,14 @@ class MainWindow(QMainWindow):
         self._apply_log_filter()
         if self.alarm_dlg.isVisible():
             self.alarm_dlg.set_pending(self._pending_list())
+        # 托盘状态点跟着"还有没有未确认告警"走：确认完最后一条就该回到绿/灰，
+        # 不能因为曾经报过一次就永远红着。
+        if getattr(self, 'tray', None) is not None:
+            if self._pending:
+                self._set_tray_icon('#D24B4A')
+            else:
+                running = self.worker is not None and self.worker.isRunning()
+                self._set_tray_icon('#2E9E5B' if running else '#8A8F98')
 
     def _apply_log_filter(self, *_args):
         only = self.ck_only_unacked.isChecked()
@@ -2317,31 +2455,42 @@ class MainWindow(QMainWindow):
             self.table.removeRow(self.table.rowCount() - 1)
         self.table.scrollToTop()
 
-    def _alarm(self, ev):
+    def _alarm(self, ev, repeat=False):
+        """严重告警：横幅、托盘、提示音、外部推送，外加弹窗。
+
+        repeat=True 表示"同一异常到点又提醒一次"：横幅在 on_event 里已经刷过，
+        这里只负责把弹窗内容换成最新的（覆盖旧窗，不叠窗）。
+        """
         text = '【%s】%s：%s' % (ev.get('level', '报警'), ev.get('task', ''),
                                ev.get('text', ''))
-        self._banner(text, warn=False)
+        if not repeat:
+            self._banner(text, warn=False)
 
-        if (self.cfg.get('notify') or {}).get('tray', True) and self.tray is not None:
+        notify = self.cfg.get('notify') or {}
+        if notify.get('tray', True) and self.tray is not None:
             self.tray.showMessage('AGC 盯屏守护 · 报警', text,
                                   QSystemTrayIcon.Critical, 15000)
         self._set_tray_icon('#D24B4A')
-        if (self.cfg.get('notify') or {}).get('sound', True):
+        if notify.get('sound', True):
             try:
                 QApplication.beep()
             except Exception:
                 pass
         self.notifier.notify(ev)
 
-        if (self.cfg.get('notify') or {}).get('popup', True):
+        if notify.get('popup', True):
             # 已确认过的同一条异常不再弹第二次（横幅、托盘、群消息照旧），
             # 否则值班点完"确认"，下一轮采样又把同一个窗子弹回来，跟没关一样。
+            # 未确认的则由"下一次报警间隔"控制重复弹窗的疏密。
             if self._ack_key(ev) in self._acked:
                 return
             pm = QPixmap(ev['shot']) if ev.get('shot') and os.path.exists(ev['shot']) \
                 else None
             # 弹窗里顺便列出其它未确认的告警：窗口被直接叉掉也不至于丢掉历史
-            self.alarm_dlg.set_pending(self._pending_list(exclude=self._ack_key(ev)))
+            me = self._ack_key(ev)
+            others = self._pending_list(exclude=me)
+            total = len(self._pending)
+            self.alarm_dlg.set_pending(others, total=total)
             self.alarm_dlg.show_alarm(ev, pm)
 
     @staticmethod
@@ -2437,6 +2586,7 @@ class MainWindow(QMainWindow):
             self._refresh_log_hint()
         new_type = (self.cfg.get('source') or {}).get('type')
         self._refresh_capture_panel()
+        self._apply_self_hide()      # 隐身开关可能刚被改过
         if old_type != new_type:
             if self.worker is not None:
                 self.stop()
@@ -2501,9 +2651,24 @@ class MainWindow(QMainWindow):
             self.tray.hide()
         QApplication.quit()
 
-    def _set_tray_icon(self, color):
-        if self.tray is not None:
-            self.tray.setIcon(dot_icon(color, 32))
+    def _set_tray_icon(self, color, tip=''):
+        """托盘图标换成"应用图标 + 状态点"，并把状态写进悬浮提示。
+
+        小图标上状态点只有几个像素，光看颜色不一定分得清，
+        所以颜色之外再把"运行中 / 已停止 / 有未确认告警"写进 tooltip。
+        """
+        if self.tray is None:
+            return
+        self.tray.setIcon(tray_icon(color))
+        n = len(self._pending)
+        if color == '#D24B4A':
+            state = '有未确认告警' + ('（%d 条）' % n if n else '')
+        elif color == '#2E9E5B':
+            state = '监测中'
+        else:
+            state = '已停止'
+        self.tray.setToolTip('AGC 盯屏守护 · %s' % '　·　'.join(
+            [x for x in (tip, state) if x]))
 
     def closeEvent(self, ev):
         if self.tray is not None and self.tray.isVisible():

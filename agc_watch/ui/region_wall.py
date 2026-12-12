@@ -110,6 +110,12 @@ class RegionWall(QWidget):
         self._recrop()
         self.update()
 
+    def clear(self):
+        """停止监测后清屏：留着最后一帧会让人以为"还在采"。"""
+        self._frame = QImage()
+        self._crops, self._scaled = {}, {}
+        self.update()
+
     def set_selected(self, tid):
         tid = tid or ''
         if tid != self._selected:

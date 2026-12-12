@@ -364,6 +364,11 @@ class ZoomWall(QScrollArea):
         self._frame = img
         self._push_frame()
 
+    def clear(self):
+        """停止监测后清屏：卡片回到"还没有画面"，不留最后一帧残影。"""
+        self._frame = None
+        self._push_frame()
+
     def set_verdicts(self, verdicts):
         self._verdicts = dict(verdicts or {})
         for tid, card in self._cards.items():

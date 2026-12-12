@@ -185,6 +185,7 @@ class SidePanel(QWidget):
                                   '右键可删除。边框不会被截进监测画面')
         self.ck_frames.toggled.connect(self.framesToggled.emit)
         rl.addWidget(self.ck_frames)
+
         hb = QHBoxLayout()
         hb.setSpacing(4)
         self.btn_pick_regions = QPushButton('添加区域…')
@@ -362,6 +363,12 @@ class SidePanel(QWidget):
         self.btn_zoom.setChecked(zoom)
         self.btn_overview.setChecked(not zoom)
         self.w_zoom.setVisible(zoom)
+
+    def set_frames(self, on):
+        """外部（工具栏"边框"按钮）改了这个开关：同步勾选框，且不再回发信号。"""
+        self.ck_frames.blockSignals(True)
+        self.ck_frames.setChecked(bool(on))
+        self.ck_frames.blockSignals(False)
 
     def set_regions(self, regions):
         """regions: [{'id','rect','name'}]，name 是它对应任务的名字。"""

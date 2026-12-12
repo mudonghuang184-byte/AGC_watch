@@ -132,14 +132,21 @@ DEFAULT_CONFIG = {
         # regions 里每块存 {id, rect}：rect 是 0~1 比例，id 用来和任务一一对应
         # （一块区域就是一个监测任务，改区域时任务跟着改）。
         # rect 保留为"第一块区域"的镜像，供旧代码读取。
+        # hide_self：抓屏时把本程序自己的窗口从画面里隐掉（WDA_EXCLUDEFROMCAPTURE），
+        # 露出它后面的真实屏幕——AGC 和本软件同屏时，判据就不会吃到自己的界面。
         'screen': {'index': 0, 'interval': 0.2, 'mode': 'full',
-                   'rect': None, 'regions': [], 'hwnd': 0, 'title': ''},
+                   'rect': None, 'regions': [], 'hwnd': 0, 'title': '',
+                   'hide_self': True},
         'stream': {'url': ''},
         'external': {},
     },
     'tasks': [json.loads(json.dumps(t)) for t in DEFAULT_TASKS],
     'notify': {
         'popup': True, 'sound': True, 'tray': True,
+        # repopup：同一异常未确认、且到了"下一次报警间隔(cooldown)"时，
+        # 是否再弹一次窗（弹窗只有一个实例，新内容覆盖旧的）。
+        # 关掉它就回到"只报首报，持续期间只在横幅/日志里提示"。
+        'repopup': True,
         'webhook': '', 'webhook_kind': 'wecom', 'cooldown': 300,
     },
     'store': {'dir': 'events', 'save_snapshot': True,

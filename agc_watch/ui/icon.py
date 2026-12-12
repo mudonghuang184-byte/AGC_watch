@@ -105,6 +105,52 @@ def app_icon():
 
 
 # ----------------------------------------------------------------------
+# 托盘图标：应用图标 + 右下角状态点
+#
+# 早前托盘只有一个纯色圆点（绿/红/灰），一眼看不出这是哪个程序，
+# 现场机器上托盘里挤了十几个图标时尤其难找。现在底图换成应用图标，
+# 状态仍用右下角的小圆点表达——"同一套图标、换个角标"，既能认出是谁，
+# 又保留了原来"红 = 有异常、绿 = 监测中、灰 = 已停"的一眼判断。
+_TRAY_CACHE = {}
+_IDLE_CACHE = {}
+
+
+def tray_icon(color='#8A8F98', size=64):
+    """托盘图标：底色是应用图标，右下角叠一个状态点。"""
+    key = (str(color), int(size))
+    hit = _TRAY_CACHE.get(key)
+    if hit is not None:
+        return hit
+
+    pm = draw(size)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    d = size * 0.42                      # 状态点直径
+    x = size - d - size * 0.02
+    y = size - d - size * 0.02
+    # 白色描边：状态点压在蓝色图标上，不描一圈会糊在一起分不清
+    p.setPen(QPen(QColor('#FFFFFF'), max(1.5, size * 0.07)))
+    p.setBrush(QColor(color))
+    p.drawEllipse(QRectF(x, y, d, d))
+    p.end()
+
+    icon = QIcon(pm)
+    _TRAY_CACHE[key] = icon
+    return icon
+
+
+def idle_pixmap(size=256):
+    """画面区"空态"用的大图标：直接按目标像素现画，别缩放 ico（会糊）。"""
+    key = int(size)
+    hit = _IDLE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    pm = draw(key)
+    _IDLE_CACHE[key] = pm
+    return pm
+
+
+# ----------------------------------------------------------------------
 def png_bytes(pixmap):
     # QBuffer() 不传 QByteArray：传临时对象只保留指针，Python 一回收就崩（实测段错误）
     buf = QBuffer()

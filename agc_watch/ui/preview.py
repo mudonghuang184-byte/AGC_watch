@@ -24,6 +24,7 @@ from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from . import CHECK_SHORT, KIND_COLORS
+from .icon import idle_pixmap
 from .imaging import scale_image
 
 HANDLE = 9          # 手柄边长（像素）
@@ -60,6 +61,7 @@ class PreviewWidget(QWidget):
         self._img_rect = QRect()         # 图像在控件内的绘制区域
         self._scaled = None              # 已按控件像素缩好的图（每帧只算一次）
         self._scaled_key = None
+        self._idle_text = '尚未开始采集'  # 没画面时图标下面那行字
         self._rois = []                  # [{'name','label','rect','kinds'}]
         self._selected = None
         self._armed = False              # 点了"框选新任务"，等一次拖拽
@@ -75,10 +77,30 @@ class PreviewWidget(QWidget):
 
     # ------------------------------------------------------------------
     def set_frame(self, img):
+        if img is None or img.isNull():
+            # 传 None = 回到空态（没开始 / 已停止）。这里必须真的清掉旧帧，
+            # 否则"点了停止但画面还停在最后一帧"，看着像还在采。
+            self.clear()
+            return
         self._img = img
         self._scaled = None              # 新帧，缩放缓存作废
         self._scaled_key = None
         self.update()
+
+    def clear(self):
+        self._img = None
+        self._scaled = None
+        self._scaled_key = None
+        self._img_rect = QRect()
+        self.update()
+
+    def set_idle_text(self, text):
+        """空态图标下面那行字：说明现在是"没开始"还是"已停止"。"""
+        text = str(text or '')
+        if text != self._idle_text:
+            self._idle_text = text
+            if self._img is None:
+                self.update()
 
     def set_rois(self, rois):
         self._rois = rois
@@ -206,10 +228,7 @@ class PreviewWidget(QWidget):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor('#14161A'))
         if self._img is None:
-            p.setPen(QColor('#8B93A1'))
-            p.setFont(QFont(self.font().family(), 11))
-            p.drawText(self.rect(), Qt.AlignCenter,
-                       '尚未开始采集\n点击"开始监测"，或先点"框选新任务"再在画面上拖拽')
+            self._paint_idle(p)
             return
 
         self._img_rect = self._fit_rect()
@@ -284,6 +303,26 @@ class PreviewWidget(QWidget):
             p.drawRoundedRect(box, 4, 4)
             p.setPen(QColor('#FFFFFF'))
             p.drawText(box, Qt.AlignCenter, hint)
+
+    def _paint_idle(self, p):
+        """空态：正中间摆应用自己的图标，底下一行小字说明当前状态。
+
+        以前这里只有两行提示文字，整块画面是一块死黑；现场看着像"程序挂了"。
+        换成应用图标后一眼能确认"这是本程序、只是还没开始采"。
+        图标按控件短边现算尺寸（32~132），DPI 缩放后也不会糊。
+        """
+        side = int(max(32, min(132, min(self.width(), self.height()) * 0.30)))
+        pm = idle_pixmap(side)
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0 - side * 0.12
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        if pm is not None and not pm.isNull():
+            p.drawPixmap(QPointF(cx - side / 2.0, cy - side / 2.0), pm)
+        if self._idle_text:
+            p.setPen(QColor('#8B93A1'))
+            p.setFont(QFont(self.font().family(), 10))
+            box = QRectF(0, cy + side / 2.0 + 8, self.width(), 24)
+            p.drawText(box, Qt.AlignHCenter | Qt.AlignTop, self._idle_text)
 
     # ------------------------------------------------------------------
     def mousePressEvent(self, ev):

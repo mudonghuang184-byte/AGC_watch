@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
-"""单个区域的配置弹窗：勾选要监测什么，再填对应参数。
+"""单个任务的配置弹窗：分页填参数，每个判据一页。
 
-V3 起三个判据用"可勾选分组"呈现——勾上才展开参数、才参与判定。
-这样一块区域可以同时看卡死和文字，也可以只留状态，配置界面不会互相盖住。
+V3 起几个判据用"可勾选"呈现——勾上才参与判定。
+V10 起改成选项卡：一页一件事（基本 / 卡死 / 状态 / 文字 / 指令），
+没勾的判据只有一行开关，点进哪页才展开哪页的参数；
+长说明一律收进 tooltip，页面上只留一句短提示。
 """
 
 import copy
@@ -10,13 +12,13 @@ import os
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QFileDialog, QFormLayout, QFrame, QGroupBox,
-                               QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-                               QPushButton, QScrollArea, QSlider, QSpinBox,
-                               QStackedWidget, QVBoxLayout, QWidget)
+                               QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+                               QLineEdit, QMessageBox, QPushButton,
+                               QSlider, QSpinBox, QStackedWidget, QTabWidget,
+                               QVBoxLayout, QWidget)
 
 from ..config import (CHECK_ORDER, KIND_FREEZE, KIND_STATE, KIND_STAMP,
                       KIND_TEXT, KIND_NAMES, checks_on, default_checks)
@@ -55,8 +57,8 @@ def _np_to_pixmap(bgr, max_w=260):
 class TaskDialog(QDialog):
     def __init__(self, task, cfg, frame_provider=None, parent=None):
         super(TaskDialog, self).__init__(parent)
-        self.setWindowTitle('区域配置')
-        self.setMinimumWidth(560)
+        self.setWindowTitle('任务配置')
+        self.setMinimumWidth(600)
         self.task = copy.deepcopy(task)
         self.task.setdefault('checks', default_checks())
         base = default_checks()
@@ -68,6 +70,7 @@ class TaskDialog(QDialog):
         self.frame_provider = frame_provider
         self._build()
         self._load()
+        self._apply_size()
 
     # ------------------------------------------------------------------
     def _build(self):
@@ -75,55 +78,32 @@ class TaskDialog(QDialog):
         root.setContentsMargins(12, 12, 12, 10)
         root.setSpacing(8)
 
-        # 三组参数全部展开后能到 800 多像素，笔记本屏放不下，
-        # 所以主体放进滚动区，按钮固定在底部。
-        body = QWidget()
-        bl = QVBoxLayout(body)
-        bl.setContentsMargins(0, 0, 6, 0)
-        bl.setSpacing(8)
+        # 一页一件事。以前四组判据参数全摊在同一页，一屏十几行、上百字说明，
+        # 改一个数要上下翻半天；现在按"基本 / 卡死 / 状态 / 文字 / 指令"分页，
+        # 没勾的判据只有一行开关，点进哪页才展开哪页的参数。
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.addTab(self._page_basic(), '基本')
+        self.tabs.addTab(self._group_freeze(), '数据卡死')
+        self.tabs.addTab(self._group_state(), '状态变化')
+        self.tabs.addTab(self._group_text(), '特定文字')
+        self.tabs.addTab(self._group_stamp(), '指令时间')
+        root.addWidget(self.tabs, 1)
 
-        top = QFormLayout()
-        top.setSpacing(8)
-        self.ed_name = QLineEdit()
-        self.ed_name.setPlaceholderText('给这块区域起个名字，例如"时钟秒位"')
-        top.addRow('区域名称', self.ed_name)
-        self.ed_size = QLabel('—')
-        top.addRow('区域位置', self.ed_size)
-        bl.addLayout(top)
-
-        bl.addWidget(self._group_freeze())
-        bl.addWidget(self._group_state())
-        bl.addWidget(self._group_text())
-        bl.addWidget(self._group_stamp())
-
-        bottom = QFormLayout()
-        bottom.setSpacing(8)
-        self.sp_cool = QSpinBox()
-        self.sp_cool.setRange(10, 3600)
-        self.sp_cool.setSuffix(' 秒')
-        self.sp_cool.setToolTip('同一个异常持续时，隔多久再提醒一次；不影响监测本身。'
-                                '异常消失会记一条恢复，再次出现立刻报警')
-        bottom.addRow('重复提醒间隔', self.sp_cool)
-        bottom.addRow('', _hint('这个区域单独的提醒间隔，默认取自"全局设置 → 通知"。'
-                                '判定是持续进行的，它只控制同一个异常还在持续时'
-                                '重复弹窗、重复记日志的疏密。'))
-        self.ck_enabled = QCheckBox('启用这个区域（取消勾选则只保留配置，不参与判定）')
-        bottom.addRow('', self.ck_enabled)
-        bl.addLayout(bottom)
+        # 判据勾选状态直接标在页签上（●=已启用），不用逐页点开确认
+        self._tab_checks = [(1, self.g_freeze, '数据卡死'),
+                            (2, self.g_state, '状态变化'),
+                            (3, self.g_text, '特定文字'),
+                            (4, self.g_stamp, '指令时间')]
+        for _idx, box, _title in self._tab_checks:
+            box.toggled.connect(self._refresh_tab_titles)
+        self._refresh_tab_titles()
 
         self.lbl_warn = QLabel('')
         self.lbl_warn.setWordWrap(True)
         self.lbl_warn.setStyleSheet('color:#A32D2D;')
         self.lbl_warn.setVisible(False)
-        bl.addWidget(self.lbl_warn)
-        bl.addStretch(1)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setWidget(body)
-        root.addWidget(scroll, 1)
+        root.addWidget(self.lbl_warn)
 
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.button(QDialogButtonBox.Ok).setText('保存')
@@ -133,23 +113,91 @@ class TaskDialog(QDialog):
         btns.rejected.connect(self.reject)
         root.addWidget(btns)
 
+    def _apply_size(self):
+        """高度按"最高的那一页"定，别按当前页：否则每切一次页签弹窗就变高变矮。
+
+        只在打开时和"判定方式"换页之后重算（换页会让内嵌的堆叠页变高变矮）。
+        """
         avail = int(self.screen().availableGeometry().height() * 0.86)
-        want = body.sizeHint().height() + 72       # 内容 + 底部按钮条
-        self.resize(580, int(min(want, avail)))
+        page_h = max(self.tabs.widget(i).sizeHint().height()
+                     for i in range(self.tabs.count()))
+        h = page_h + self.tabs.tabBar().sizeHint().height() + 104
+        self.resize(620, int(min(avail, max(400, h))))
+
+    # ------------------------------------------------------------------
+    def _page_basic(self):
+        """名称、位置、是否启用、提醒间隔——跟"监测什么"无关的那几项。"""
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(12, 12, 12, 10)
+        lay.setSpacing(8)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.ed_name = QLineEdit()
+        self.ed_name.setPlaceholderText('给这块区域起个名字，例如"时钟秒位"')
+        form.addRow('区域名称', self.ed_name)
+        self.ed_size = QLabel('—')
+        form.addRow('区域位置', self.ed_size)
+        self.sp_cool = QSpinBox()
+        self.sp_cool.setRange(10, 3600)
+        self.sp_cool.setSingleStep(30)
+        self.sp_cool.setSuffix(' 秒')
+        self.sp_cool.setToolTip('这条异常还在持续时，隔多久再弹一次窗、再记一条日志。\n'
+                                '异常出现的那一刻立刻报警，不受它影响；\n'
+                                '异常消失后再出现也会立刻报警。')
+        form.addRow('下一次报警间隔', self.sp_cool)
+        lay.addLayout(form)
+
+        lay.addWidget(_hint('默认取"全局设置 → 通知"里的值，这里可以给这个区域单独调。'))
+
+        self.ck_enabled = QCheckBox('启用这个区域（取消勾选则只保留配置，不参与判定）')
+        lay.addWidget(self.ck_enabled)
+
+        self.lbl_summary = QLabel('')
+        self.lbl_summary.setWordWrap(True)
+        self.lbl_summary.setStyleSheet('color:#5B48C8;background:#F7F4FE;'
+                                       'border:1px solid #EDE7FD;border-radius:6px;'
+                                       'padding:6px 8px;')
+        lay.addWidget(self.lbl_summary)
+        lay.addStretch(1)
+        return w
 
     # ------------------------------------------------------------------
     def _group(self, title, kind):
-        box = QGroupBox(title)
-        box.setObjectName('checkBox')
-        box.setCheckable(True)
+        """判据页顶部的开关。返回 QCheckBox —— 它的 checked 就是"启用本判据"。"""
+        box = QCheckBox('启用「%s」判据' % title)
         box.setChecked(bool(self.task['checks'][kind].get('on')))
-        lay = QVBoxLayout(box)
-        lay.setContentsMargins(10, 8, 10, 8)
-        lay.setSpacing(6)
-        return box, lay
+        return box
 
+    def _page_lay(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(12, 12, 12, 8)
+        lay.setSpacing(8)
+        return w, lay
+
+    def _refresh_tab_titles(self, *_args):
+        """页签标题标出勾选状态；"基本"页再给一句当前监测项汇总。"""
+        if not getattr(self, '_tab_checks', None):
+            return
+        names = []
+        for idx, box, title in self._tab_checks:
+            on = box.isChecked()
+            self.tabs.setTabText(idx, ('● ' if on else '') + title)
+            if on:
+                names.append(title)
+        if getattr(self, 'lbl_summary', None) is not None:
+            self.lbl_summary.setText(
+                ('当前监测：' + ' + '.join(names)) if names
+                else '当前没有勾选任何监测项（保存前请至少勾一项）')
+
+    # ------------------------------------------------------------------
     def _group_freeze(self):
-        self.g_freeze, lay = self._group('数据卡死', KIND_FREEZE)
+        w, lay = self._page_lay()
+        self.g_freeze = self._group('数据卡死', KIND_FREEZE)
+        lay.addWidget(self.g_freeze)
+
         form = QFormLayout()
         self.sp_d = QSpinBox()
         self.sp_d.setRange(30, 600)
@@ -162,13 +210,12 @@ class TaskDialog(QDialog):
         # 文字证据：把整块区域的字抽出来。
         # 现场原话："时间列一分钟只会改变一个数字，但其他数值会下发，
         # 希望把整个框选的画面信息提取，然后可视化，同时作为判断画面卡死的依据。"
-        self.ck_freeze_text = QCheckBox('同时抽取区域文字（画面下方显示，并作为卡死佐证）')
+        self.ck_freeze_text = QCheckBox('同时抽取区域文字（显示在画面下方，并作为卡死佐证）')
         self.ck_freeze_text.setToolTip(
-            '勾上后，每次采样会把这块区域里的多行文字识别出来：\n'
-            '· 摆到画面下方，值班不用眯眼看糊图也知道现在写着什么；\n'
-            '· 文字确认变了 = 画面还活着，能兜住"大区域里只跳一个数字、'
-            '像素变化率低于阈值"造成的误报。\n'
-            '抽不出字不会影响判定（照旧按像素帧差走），界面会显示"读不出"。')
+            '勾上后每次采样会把这块区域的多行文字识别出来：\n'
+            '· 摆到画面下方，不用眯眼看糊图也知道现在写着什么；\n'
+            '· 文字确认变了 = 画面还活着，能兜住"大区域里只跳一个数字"造成的误报。\n'
+            '抽不出字不影响判定（照旧按像素帧差走），界面会显示"读不出"。')
         lay.addWidget(self.ck_freeze_text)
 
         row = QHBoxLayout()
@@ -183,19 +230,20 @@ class TaskDialog(QDialog):
         row.addWidget(self.sp_freeze_every, 1)
         lay.addLayout(row)
 
-        lay.addWidget(_hint('建议框"正常时每秒都在变"的位置（时钟秒位、刷新计数），'
-                            'D 取刷新周期的 20~25 倍，默认 120 秒。若框的是几秒才变一次'
-                            '的数据（如有功功率），D 要设到 300 秒以上，报警会明显变慢。'))
-        lay.addWidget(_hint('框住一整块"多行数值"也可以：勾上文字证据后，'
-                            '只要其中任何一个数字在刷新，就不会判卡死。'))
+        lay.addWidget(_hint('框"每秒都在变"的位置（时钟秒位、刷新计数）；'
+                            '框几秒才变一次的数据（有功功率）要加大 D。'))
+        lay.addStretch(1)
         self._wire(self.g_freeze, self._freeze_widgets())
-        return self.g_freeze
+        return w
 
     def _freeze_widgets(self):
         return [self.sp_d, self.ck_freeze_text, self.sp_freeze_every]
 
     def _group_state(self):
-        self.g_state, lay = self._group('状态变化（压板 / 开关量）', KIND_STATE)
+        w, lay = self._page_lay()
+        self.g_state = self._group('状态变化', KIND_STATE)
+        lay.addWidget(self.g_state)
+
         form = QFormLayout()
         form.setSpacing(8)
         self.cmb_state_mode = QComboBox()
@@ -214,11 +262,12 @@ class TaskDialog(QDialog):
         self.stack_state.addWidget(self._page_state_color())
         self.stack_state.addWidget(self._page_state_ref())
         lay.addWidget(self.stack_state)
-        lay.addWidget(_hint('无论用哪种方式，判不准时都不会沉默：界面显示"不确定"或'
-                            '"未配置"，并按警告提示一次，避免"看着正常其实程序已失效"。'))
+        lay.addWidget(_hint('判不准时不会沉默：界面显示"不确定"或"未配置"，'
+                            '并按警告提示一次。'))
+        lay.addStretch(1)
         self._wire(self.g_state, [self.cmb_state_mode, self.sp_debounce,
                                   self.stack_state])
-        return self.g_state
+        return w
 
     def _page_state_color(self):
         w = QWidget()
@@ -232,9 +281,10 @@ class TaskDialog(QDialog):
         form.addRow('期望状态', self.cmb_expect)
         lay.addLayout(form)
 
-        lay.addWidget(_hint('颜色标定（可选）：把光标移到 AGC 的绿色/红色压板上，'
-                            '点对应按钮记录当前颜色。不标定也能判，标定后更容易在'
-                            '反光或色偏的现场区分。'))
+        cal = _hint('颜色标定可选：不标定也能判，标定后更抗反光和色偏。')
+        cal.setToolTip('把光标移到 AGC 的绿色/红色压板上，点对应按钮记录当前颜色。\n'
+                       '不标定也能判；标定后更容易在反光或色偏的现场区分。')
+        lay.addWidget(cal)
 
         row = QHBoxLayout()
         self.sw_in = QLabel('投入色：未记录')
@@ -252,9 +302,6 @@ class TaskDialog(QDialog):
         row2.addWidget(self.btn_in)
         row2.addWidget(self.btn_out)
         lay.addLayout(row2)
-
-        lay.addWidget(_hint('绿色（投入）与红色（退出）都识别不到时，状态输出'
-                            '"不确定"，界面按 fail-safe 提示，不会沉默。'))
         return w
 
     def _page_state_ref(self):
@@ -263,8 +310,10 @@ class TaskDialog(QDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
 
-        lay.addWidget(_hint('上传一张"这就是正确状态"的截图，之后这块区域就和它比：'
-                            '像 = 正常，明显不像 = 报警。不用管它是什么颜色。'))
+        hint = _hint('上传或现取一张"正确状态"的截图，之后和它比：像 = 正常，明显不像 = 报警。')
+        hint.setToolTip('参考图存成 png（无损，基线差异更小），换分辨率会自动缩放比对；\n'
+                        '换了机位、改了窗口大小或区域长宽比，请重新上传。')
+        lay.addWidget(hint)
 
         row = QHBoxLayout()
         self.ed_ref = QLineEdit()
@@ -323,13 +372,13 @@ class TaskDialog(QDialog):
         self.lbl_ref_test.setWordWrap(True)
         self.lbl_ref_test.setStyleSheet('color:#6B7280;')
         lay.addWidget(self.lbl_ref_test)
-
-        lay.addWidget(_hint('参考图存成 png（无损，基线差异更小），换分辨率会自动缩放比对；'
-                            '但换了机位、改了窗口大小或区域长宽比，请重新上传。'))
         return w
 
     def _group_text(self):
-        self.g_text, lay = self._group('特定文字', KIND_TEXT)
+        w, lay = self._page_lay()
+        self.g_text = self._group('特定文字', KIND_TEXT)
+        lay.addWidget(self.g_text)
+
         form = QFormLayout()
         self.cmb_mode = QComboBox()
         self.cmb_mode.addItem('OCR 关键字（系统自带识别，推荐）', 'ocr')
@@ -347,6 +396,7 @@ class TaskDialog(QDialog):
         row3 = QHBoxLayout()
         self.sl_thr = QSlider(Qt.Horizontal)
         self.sl_thr.setRange(50, 99)
+        self.sl_thr.setToolTip('与模板的相似度高于这个值就算"出现"。越低越宽松。')
         self.sl_thr.valueChanged.connect(self._update_thr)
         self.lbl_thr = QLabel('0.80')
         row3.addWidget(self.sl_thr, 1)
@@ -356,6 +406,8 @@ class TaskDialog(QDialog):
         row4 = QHBoxLayout()
         self.sl_fuzzy = QSlider(Qt.Horizontal)
         self.sl_fuzzy.setRange(60, 98)
+        self.sl_fuzzy.setToolTip('识别结果与关键字的相似度门槛。\n'
+                                 '越低越容易命中，也越容易误报；0.82 大约能容忍认错一个字。')
         self.sl_fuzzy.valueChanged.connect(self._update_fuzzy)
         self.lbl_fuzzy = QLabel('0.82')
         row4.addWidget(self.sl_fuzzy, 1)
@@ -363,11 +415,10 @@ class TaskDialog(QDialog):
         form2.addRow('OCR 容错', row4)
         self._form_thr = form2
         lay.addLayout(form2)
-        lay.addWidget(_hint('OCR 容错越低越容易命中，但误报也会变多；'
-                            '0.82 大约能容忍一个字认错。'))
+        lay.addStretch(1)
 
         self._wire(self.g_text, [self.cmb_mode, self.stack, self.sl_thr, self.sl_fuzzy])
-        return self.g_text
+        return w
 
     def _page_ocr(self):
         w = QWidget()
@@ -382,8 +433,7 @@ class TaskDialog(QDialog):
         self.lbl_ocr.setWordWrap(True)
         form.addRow('识别引擎', self.lbl_ocr)
         lay.addLayout(form)
-        lay.addWidget(_hint('拍屏摩尔纹会影响识别率，关键字尽量取 3 个字以上、'
-                            '字形差异大的词；用 | 写多个关键字可以互为补充。'))
+        lay.addWidget(_hint('拍屏摩尔纹会影响识别率：关键字取 3 个字以上、字形差异大的词。'))
         return w
 
     def _page_tpl(self):
@@ -406,8 +456,7 @@ class TaskDialog(QDialog):
         self.lbl_tpl.setStyleSheet('background:#FAFBFC;border:1px dashed #E5E7EB;'
                                    'border-radius:6px;color:#8A8F98;')
         lay.addWidget(self.lbl_tpl)
-        lay.addWidget(_hint('取模板时先让画面切到"目标文字出现"的状态，再点按。'
-                            '模板存的是像素，换分辨率后会自动缩放比对，但换字体或改版会失效。'))
+        lay.addWidget(_hint('在"目标文字出现"的那一刻取模板最准；换分辨率会自动缩放比对。'))
         return w
 
     def _group_stamp(self):
@@ -419,7 +468,10 @@ class TaskDialog(QDialog):
         现场"调度指令一分钟一条"，指令下发时间这一列停住不动，
         就是最直接的"指令进不来"的证据。
         """
-        self.g_stamp, lay = self._group('指令时间（调度指令下发时间 / 遥测值）', KIND_STAMP)
+        w, lay = self._page_lay()
+        self.g_stamp = self._group('指令时间', KIND_STAMP)
+        lay.addWidget(self.g_stamp)
+
         form = QFormLayout()
         form.setSpacing(8)
 
@@ -469,16 +521,14 @@ class TaskDialog(QDialog):
         form.addRow('检测间隔', self.sp_stamp_every)
 
         lay.addLayout(form)
-        lay.addWidget(_hint('框住画面上会随调度指令变化的"值"——最典型的是指令列表里的'
-                            '下发时间列，或某一路遥测的实时数值。程序会 OCR 出这个值，'
-                            '与前几次采样对比：值在变就正常，值停住不动就报警。\n'
-                            '取时刻时取的是所有候选里最晚的一个，'
-                            '所以指令列表从上到下、从新到旧排都能取对。'))
+        lay.addWidget(_hint('框住随调度指令变化的值（指令列表的下发时间列、或某路遥测数值）：'
+                            '值在变就正常，停住不动就报警。'))
+        lay.addStretch(1)
 
         self._wire(self.g_stamp, [self.cmb_stamp_field, self.ed_stamp_pattern,
                                   self.sp_stamp_d, self.sp_stamp_samples,
                                   self.sp_stamp_tol, self.sp_stamp_every])
-        return self.g_stamp
+        return w
 
     def _on_stamp_field_changed(self, _idx):
         """只有选了"自定义正则"才让正则输入框可编辑。
@@ -502,9 +552,25 @@ class TaskDialog(QDialog):
         _apply(box.isChecked())
         return _apply
 
+    def _fit_stack(self, stack):
+        """把 QStackedWidget 的高度锁到"当前这一页"。
+
+        QStackedWidget 的 sizeHint 取的是所有子页里最高的那个：比如"按颜色判别"
+        只有两行，却因为"参考图比对"那页更高，中间空出一大块。换页时重新锁一次，
+        参数就贴着上一行排，页与页之间不再跳空。
+        """
+        page = stack.currentWidget()
+        if page is None:
+            return
+        h = max(48, int(page.sizeHint().height()))
+        stack.setMinimumHeight(h)
+        stack.setMaximumHeight(h)
+
     def _on_mode_changed(self, _idx):
         is_ocr = self.cmb_mode.currentData() == 'ocr'
         self.stack.setCurrentIndex(0 if is_ocr else 1)
+        self._fit_stack(self.stack)
+        QTimer.singleShot(0, self._apply_size)
         # 模板模式用"模板阈值"，OCR 模式用"OCR 容错"，另一个藏起来免得误导
         try:
             self._form_thr.setRowVisible(0, not is_ocr)
@@ -523,6 +589,8 @@ class TaskDialog(QDialog):
     def _on_state_mode_changed(self, _idx):
         is_ref = self.cmb_state_mode.currentData() == 'ref'
         self.stack_state.setCurrentIndex(1 if is_ref else 0)
+        self._fit_stack(self.stack_state)
+        QTimer.singleShot(0, self._apply_size)
 
     def _update_ref_thr(self, val):
         self.lbl_ref_thr.setText('%.2f' % (val / 100.0))
@@ -844,9 +912,10 @@ class TaskDialog(QDialog):
         t = self._collect()
         kinds = checks_on(t)
         if not kinds:
-            self.lbl_warn.setText('请至少勾选一种监测项（数据卡死 / 状态变化 / 特定文字），'
-                                  '否则这块区域没有任何判据。')
+            self.lbl_warn.setText('还没有勾选任何监测项（卡死 / 状态 / 文字 / 指令），'
+                                  '这块区域不会参与判定。')
             self.lbl_warn.setVisible(True)
+            self.tabs.setCurrentIndex(0)     # 回到"基本"页，一眼看到汇总
             return False
         self.lbl_warn.setVisible(False)
         return True
