@@ -1,0 +1,201 @@
+# -*- coding: utf-8 -*-
+"""异常弹窗：出现严重异常时置顶显示，带现场截图。
+
+设计要点：
+1. **不挂父窗口**。挂 parent 的子窗口会跟着主窗口一起最小化，而值班时主窗口通常
+   缩在托盘里，那样弹窗根本弹不出来。这里做成独立顶层窗口，任务栏可见。
+2. **非模态、可复用**。模态对话框会卡住界面线程，连续来几条异常就会堆一堆窗口。
+   新异常直接替换内容并置顶。
+3. **确认即移除**。点「确认并关闭」、按 Esc、点标题栏关闭按钮，三者等价：
+   发 confirmed 信号 -> 关闭窗口。主窗口据此记一条"值班确认"，并把该条异常
+   标记为已阅——同一条异常（同任务同判据同级别）在恢复前不再弹第二次。
+"""
+
+import os
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QGuiApplication, QPixmap
+from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QPushButton,
+                               QVBoxLayout)
+
+from . import KIND_LABELS
+
+
+class AlarmDialog(QDialog):
+    # 确认后把当时展示的事件回传给主窗口（用于记日志、标记已阅）
+    confirmed = Signal(dict)
+    # 想去主界面看"还有哪些告警没确认"
+    showHistory = Signal()
+
+    def __init__(self, parent=None):
+        super(AlarmDialog, self).__init__(None)   # 故意不挂 parent，见文件头第 1 条
+        self.setWindowTitle('AGC 盯屏守护 · 异常提醒')
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        self.setWindowFlag(Qt.WindowCloseButtonHint, True)
+        self.setModal(False)
+        self.setMinimumWidth(460)
+        self.setStyleSheet('QDialog{background:#FFFFFF;}')
+        self._shot = ''
+        self._ev = {}          # 当前展示的事件
+        self._placed = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 12)
+        lay.setSpacing(8)
+
+        self.lbl_title = QLabel('异常')
+        self.lbl_title.setStyleSheet('color:#B3261E;font-size:16px;font-weight:600;')
+        lay.addWidget(self.lbl_title)
+
+        self.lbl_meta = QLabel()
+        self.lbl_meta.setStyleSheet('color:#6B7280;')
+        lay.addWidget(self.lbl_meta)
+
+        self.lbl_text = QLabel()
+        self.lbl_text.setWordWrap(True)
+        self.lbl_text.setStyleSheet('color:#1F2430;')
+        lay.addWidget(self.lbl_text)
+
+        # 卡死报警时，把当时画面上认到的文字摆出来：
+        # 值班不用去翻截图就知道是哪个值停住了，也能当场判断是不是框错了区域。
+        self.lbl_evidence = QLabel()
+        self.lbl_evidence.setWordWrap(True)
+        self.lbl_evidence.setVisible(False)
+        self.lbl_evidence.setStyleSheet(
+            'background:#F5F6F8;border:1px solid #E5E7EB;border-radius:6px;'
+            'padding:6px 8px;color:#1F2430;')
+        lay.addWidget(self.lbl_evidence)
+
+        # 未确认的其它告警：弹窗没点"确认"时，历史不能就这么消失
+        self.lbl_pending = QLabel()
+        self.lbl_pending.setWordWrap(True)
+        self.lbl_pending.setVisible(False)
+        self.lbl_pending.setStyleSheet('color:#8A5A00;')
+        lay.addWidget(self.lbl_pending)
+
+        self.lbl_shot = QLabel()
+        self.lbl_shot.setAlignment(Qt.AlignCenter)
+        self.lbl_shot.setMinimumHeight(64)
+        self.lbl_shot.setStyleSheet('background:#14161A;border-radius:6px;color:#8A8F98;')
+        self.lbl_shot.setText('无截图')
+        lay.addWidget(self.lbl_shot)
+
+        self.lbl_hint = QLabel()
+        self.lbl_hint.setWordWrap(True)
+        self.lbl_hint.setStyleSheet('color:#8A8F98;font-size:11px;')
+        self.lbl_hint.setText('点「确认并关闭」（或按 Esc）即移除本弹窗。'
+                              '异常仍在持续时只在日志和顶部横幅提示，不再反复弹窗；'
+                              '恢复后再次异常会重新弹出。')
+        lay.addWidget(self.lbl_hint)
+
+        row = QHBoxLayout()
+        self.btn_history = QPushButton('查看未确认告警')
+        self.btn_history.setToolTip('回到主界面，只看还没确认的告警（也可以在那里逐条确认）')
+        self.btn_history.clicked.connect(self.showHistory.emit)
+        self.btn_history.setVisible(False)
+        row.addWidget(self.btn_history)
+        row.addStretch(1)
+        self.btn_shot = QPushButton('打开截图')
+        self.btn_shot.clicked.connect(self._open_shot)
+        row.addWidget(self.btn_shot)
+        self.btn_ack = QPushButton('确认并关闭')
+        self.btn_ack.setObjectName('primary')
+        self.btn_ack.setDefault(True)
+        self.btn_ack.setAutoDefault(True)
+        self.btn_ack.setToolTip('关闭本弹窗；这条异常在恢复前不再弹出')
+        self.btn_ack.clicked.connect(self.ack)
+        row.addWidget(self.btn_ack)
+        lay.addLayout(row)
+
+    # ------------------------------------------------------------------
+    def set_pending(self, items):
+        """告诉弹窗"还有哪些告警没确认"，让用户当场就能看到历史。"""
+        items = list(items or [])
+        self.btn_history.setVisible(bool(items))
+        if not items:
+            self.lbl_pending.setVisible(False)
+            self.lbl_pending.setText('')
+            return
+        lines = ['另有 %d 条未确认告警（在弹窗或日志里确认后才会消除）：' % len(items)]
+        for it in items[:3]:
+            txt = ' '.join(str(it.get('text') or '').split())
+            if len(txt) > 40:
+                txt = txt[:39] + '…'
+            lines.append('· %s　%s：%s'
+                         % (it.get('time', ''), it.get('task', ''), txt))
+        if len(items) > 3:
+            lines.append('…其余 %d 条见主界面日志' % (len(items) - 3))
+        self.lbl_pending.setText('\n'.join(lines))
+        self.lbl_pending.setVisible(True)
+
+    def show_alarm(self, event, pixmap=None):
+        self._ev = dict(event or {})
+        self.lbl_title.setText('【%s】%s' % (event.get('level', '报警'),
+                                            event.get('task') or '监测任务'))
+        self.lbl_meta.setText('%s　监测方式：%s'
+                              % (event.get('time', ''),
+                                 KIND_LABELS.get(event.get('kind'), event.get('kind', ''))))
+        self.lbl_text.setText(event.get('text', ''))
+        ev_text = ' '.join(str(event.get('evidence') or '').splitlines()[0:3])
+        if ev_text.strip():
+            self.lbl_evidence.setText('画面文字：' + ev_text.strip())
+            self.lbl_evidence.setVisible(True)
+        else:
+            self.lbl_evidence.setVisible(False)
+            self.lbl_evidence.setText('')
+        self._shot = event.get('shot', '') or ''
+        self.btn_shot.setEnabled(bool(self._shot and os.path.exists(self._shot)))
+
+        if pixmap is not None and not pixmap.isNull():
+            self.lbl_shot.setPixmap(pixmap.scaledToWidth(420, Qt.SmoothTransformation))
+        else:
+            self.lbl_shot.setPixmap(QPixmap())
+            self.lbl_shot.setText('无截图')
+
+        self.show()
+        self._place_once()
+        self.raise_()
+        self.activateWindow()
+        self.btn_ack.setFocus()
+
+    def _place_once(self):
+        """首次出现放在主屏右上角，不挡住中间的画面区域。只在第一次定位，
+        之后用户自己拖到哪就留在哪。"""
+        if self._placed:
+            return
+        self._placed = True
+        scr = QGuiApplication.primaryScreen()
+        if scr is None:
+            return
+        g = scr.availableGeometry()
+        self.adjustSize()
+        w, h = self.size().width(), self.size().height()
+        self.move(g.right() - w - 24, g.top() + 24)
+
+    # ------------------------------------------------------------------
+    def ack(self):
+        """确认：发信号 + 隐藏窗口。重复点击/与 closeEvent 竞态时只发一次。
+
+        这里用 hide() 而不是 close()：QDialog 的 closeEvent 内部会调 reject()，
+        而 reject() 又回到 ack()，用 close() 会形成一次自调用并把窗口留在屏幕上。
+        """
+        ev, self._ev = self._ev, {}
+        if not ev:
+            return
+        self.hide()
+        self.confirmed.emit(ev)
+
+    # QDialog 默认的 Esc 走 reject()，不会触发 closeEvent，这里改成同一套语义
+    def reject(self):
+        self.ack()
+
+    def closeEvent(self, ev):
+        # 点标题栏的 X 也算确认，避免"关掉了但主窗口还以为是未阅"
+        event, self._ev = self._ev, {}
+        super(AlarmDialog, self).closeEvent(ev)
+        if event:
+            self.confirmed.emit(event)
+
+    def _open_shot(self):
+        if self._shot and os.path.exists(self._shot):
+            os.startfile(self._shot)

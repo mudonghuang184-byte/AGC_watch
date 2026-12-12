@@ -1,0 +1,30 @@
+# ---- Python ----
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# ---- IDE ----
+.idea/
+.vscode/
+*.swp
+
+# ---- 运行产物（本机值守时生成，不进仓库）----
+events/
+logs/
+shots/
+*.log
+
+# ---- 测试素材与大文件 ----
+tests_data/
+_backup_ui_*/
+
+# ---- 本地记忆 / 会话数据 ----
+.workbuddy/
+
+# ---- 系统 ----
+Thumbs.db
+desktop.ini
+.DS_Store
