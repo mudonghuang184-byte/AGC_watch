@@ -57,6 +57,7 @@ V4.7 起不再"一张灰度图直接喂进去"，改成多路增强 + 择优（W
 
 import difflib
 import re
+import threading
 import time
 import unicodedata
 
@@ -66,6 +67,17 @@ import numpy as np
 _BACKEND = None        # 'rapidocr' / 'winocr' / None
 _ENGINE = None
 _TRIED = False
+# 后端只初始化一次，但初始化要 4~5 秒（读 onnx 模型 + ORT 图优化）。
+# gui 启动时会开一个预热线程去付这笔钱，这段时间里判据线程/界面也会来问
+# "现在能用哪个后端"。没有锁的话：加载中 _TRIED 已经是 True、_ENGINE 还是
+# None，后来者直接拿到 (None, None) —— 文字判据当场判"不可用"，
+# 而预热完其实好好的。加锁让后来者排队等同一个结果，别看到半成品状态。
+_LOCK = threading.RLock()
+# 同一时刻只允许"一路"在用引擎推理。
+# RapidOCR 的前后处理（切行、reshape、CTC 解码）不是线程安全的，而引擎实例
+# 是全局共用的：判据线程、启动预热、界面里的"检测一次"都可能同时来调。
+# 这里串行化只保住正确性，代价是排队——单次识别 0.2~2 秒，可接受。
+_RUN_LOCK = threading.Lock()
 _NOTE = ''
 
 # 放大策略：按"字的实际高度"而不是"整个 ROI 的高度"决定倍数。
@@ -284,7 +296,10 @@ def warm_up():
     if fn is None:
         return False
     try:
-        fn(np.full((40, 160, 3), 255, np.uint8))
+        # 预热也是"在用引擎"，和正常识别抢同一个 _RUN_LOCK：
+        # 这 4~5 秒里用户可能已经点了开始监测，判据线程会来调同一个引擎。
+        with _RUN_LOCK:
+            fn(np.full((40, 160, 3), 255, np.uint8))
     except Exception:
         return False
     return True
@@ -360,18 +375,25 @@ def backend():
     保证"零依赖也能跑"，只是认数字和标点会明显吃力。
     """
     global _BACKEND, _ENGINE, _TRIED, _OCR_BUDGET_S
-    if _TRIED:
-        return _BACKEND, _ENGINE
-    _TRIED = True
-    _ENGINE = _load_rapidocr()
-    if _ENGINE is not None:
-        _BACKEND = 'rapidocr'
-    else:
-        _ENGINE = _load_winocr()
+    with _LOCK:
+        if _TRIED:
+            return _BACKEND, _ENGINE
+        _TRIED = True            # 占位必须在持锁期间做，见 _LOCK 处的说明
+        try:
+            _ENGINE = _load_rapidocr()
+        except Exception:
+            _ENGINE = None       # 模型缺失/版本不兼容都不该让判据线程崩
         if _ENGINE is not None:
-            _BACKEND = 'winocr'
-    _OCR_BUDGET_S = _BUDGET.get(_BACKEND, 0.8)
-    return _BACKEND, _ENGINE
+            _BACKEND = 'rapidocr'
+        else:
+            try:
+                _ENGINE = _load_winocr()
+            except Exception:
+                _ENGINE = None
+            if _ENGINE is not None:
+                _BACKEND = 'winocr'
+        _OCR_BUDGET_S = _BUDGET.get(_BACKEND, 0.8)
+        return _BACKEND, _ENGINE
 
 
 def available():
@@ -669,7 +691,8 @@ def _score(text):
 
 def _safe(fn, img):
     try:
-        out = fn(img)
+        with _RUN_LOCK:
+            out = fn(img)
     except Exception as exc:                     # 单路失败不影响其它路
         return ('', 0.0, str(exc))
     if isinstance(out, tuple):

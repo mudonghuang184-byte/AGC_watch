@@ -85,6 +85,49 @@ def _serve_single_instance(win):
 
 
 def main(argv=None):
+    """入口。包一层兜底：start_gui.bat 用 pythonw 启动，没有控制台，
+    未捕获的异常只会让进程静默退出（用户看到的就是"点了没反应"）。
+    这里把栈写进 logs/crash_*.log，并尽量弹个窗指个路。
+    """
+    try:
+        return _run(argv)
+    except Exception:
+        import traceback
+        path = _write_crash_log(traceback.format_exc())
+        try:
+            from PySide6.QtWidgets import QApplication, QMessageBox
+            if QApplication.instance() is not None:
+                box = QMessageBox()
+                box.setWindowTitle('AGC 盯屏守护 启动失败')
+                box.setIcon(QMessageBox.Critical)
+                box.setText('程序启动时出错，没能打开窗口。')
+                box.setInformativeText(
+                    '详细信息已写入：\n%s\n\n把那个文件发给维护人员即可定位。' % path
+                    if path else '详细信息写入日志失败，请从命令行运行查看报错：\n'
+                    'python -m agc_watch.gui')
+                box.setStandardButtons(QMessageBox.Ok)
+                box.exec()
+        except Exception:
+            pass
+        return 1
+
+
+def _write_crash_log(text):
+    import os
+    import time
+    try:
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        folder = os.path.join(root, 'logs')
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, 'crash_%s.log' % time.strftime('%Y%m%d_%H%M%S'))
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text)
+        return path
+    except Exception:
+        return ''
+
+
+def _run(argv=None):
     app = QApplication(argv if argv is not None else sys.argv)
     app.setApplicationName('AGC 盯屏守护')
     app.setOrganizationName('中广核新能源湖北公司')
@@ -113,30 +156,36 @@ def main(argv=None):
     win.show()
     # server 必须持有引用，否则会被回收、管道随之关闭
     win._instance_server = _serve_single_instance(win)
-    _warm_ocr_async()
+    _warm_ocr_async(win)
     return app.exec()
 
 
-def _warm_ocr_async():
-    """后台把 OCR 模型预热好，别让第一轮判定去付那 3 秒的初始化钱。
+def _warm_ocr_async(win):
+    """后台把 OCR 模型预热好，别让第一轮判定去付那 4 秒的初始化钱。
 
-    首次建 onnxruntime session + 一次推理实测约 3 秒（读模型、图优化、算子预热）。
+    首次建 onnxruntime session + 一次推理实测要 4~5 秒（读模型、图优化、算子预热）。
     放在这里做的好处是不占用 UI 线程，也不影响用户点"开始监测"之后的感觉；
     预热失败不影响什么——真正调用时还有一次懒加载的机会。
+
+    win 必须由调用方传进来：本函数会被 main() 里的局部变量调用，
+    直接引用名字会 NameError（pythonw 无控制台，表现为"点了没反应"）。
+
+    为什么用 threading.Thread 而不是 QThread：
+        预热窗口有 4~5 秒，用户完全可能在这期间就关掉程序。QThread 对象
+        被销毁时如果还在跑，Qt 会直接 abort 整个进程（0xC0000409），
+        表现为"一启动就闪退"。这里跑的是纯 CPU 的 OCR 初始化，不碰任何
+        Qt 对象，用 daemon 线程最合适：退出时不用等它，也不会崩。
     """
-    from PySide6.QtCore import QThread
+    import threading
 
-    class _Warm(QThread):
-        def run(self):
-            try:
-                from .vision import ocr as ocr_mod
-                ocr_mod.warm_up()
-            except Exception:
-                pass            # 预热是纯优化，任何异常都不该冒到界面上
+    def _work():
+        try:
+            from .vision import ocr as ocr_mod
+            ocr_mod.warm_up()
+        except Exception:
+            pass            # 预热是纯优化，任何异常都不该冒到界面上
 
-    th = _Warm()
-    # 线程结束后自己删掉；保留引用防止被 GC（父对象是窗口，窗口在就不回收）
-    th.finished.connect(th.deleteLater)
+    th = threading.Thread(target=_work, name='ocr-warm', daemon=True)
     th.start()
     win._ocr_warm_thread = th
 
