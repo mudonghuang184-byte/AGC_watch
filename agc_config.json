@@ -37,33 +37,25 @@
       "interval": 1.0,
       "mode": "regions",
       "rect": [
-        0.1156,
-        0.0769,
-        0.1406,
-        0.2176
+        0.5557,
+        0.4565,
+        0.2458,
+        0.1222
       ],
       "regions": [
         {
-          "id": "r1",
-          "rect": [
-            0.1156,
-            0.0769,
-            0.1406,
-            0.2176
-          ]
-        },
-        {
           "id": "r2",
           "rect": [
-            0.1365,
-            0.3426,
-            0.1661,
-            0.2296
+            0.5557,
+            0.4565,
+            0.2458,
+            0.1222
           ]
         }
       ],
       "hwnd": 0,
-      "title": ""
+      "title": "",
+      "hide_self": true
     },
     "stream": {
       "url": ""
@@ -73,65 +65,18 @@
   "tasks": [
     {
       "id": "t2",
-      "name": "区域 1",
-      "enabled": false,
+      "name": "区域 2",
+      "enabled": true,
       "rect": [
-        0.1156,
-        0.0769,
-        0.1406,
-        0.2176
+        0.5557,
+        0.4565,
+        0.2458,
+        0.1222
       ],
-      "cooldown": 300,
+      "cooldown": 10,
       "checks": {
         "freeze": {
           "on": true,
-          "D": 121,
-          "ocr_text": true,
-          "every": 0
-        },
-        "state": {
-          "on": false,
-          "mode": "color",
-          "expect": "投入",
-          "debounce": 2,
-          "ref": "",
-          "ref_threshold": 0.25
-        },
-        "text": {
-          "on": false,
-          "mode": "template",
-          "template": "",
-          "keyword": "",
-          "threshold": 0.8,
-          "fuzzy": 0.82
-        },
-        "stamp": {
-          "on": false,
-          "field": "time",
-          "pattern": "",
-          "D": 120,
-          "samples": 2,
-          "tolerance": 0,
-          "every": 0
-        }
-      },
-      "region": "r1",
-      "scope": "desk"
-    },
-    {
-      "id": "t4",
-      "name": "区域 2",
-      "enabled": false,
-      "rect": [
-        0.1365,
-        0.3426,
-        0.1661,
-        0.2296
-      ],
-      "cooldown": 300,
-      "checks": {
-        "freeze": {
-          "on": false,
           "D": 121,
           "ocr_text": true,
           "every": 0
@@ -148,7 +93,7 @@
           "on": true,
           "mode": "ocr",
           "template": "",
-          "keyword": "USB",
+          "keyword": "您好",
           "threshold": 0.8,
           "fuzzy": 0.82
         },
@@ -162,14 +107,15 @@
           "every": 0
         }
       },
-      "region": "r2",
-      "scope": "desk"
+      "scope": "desk",
+      "region": "r2"
     }
   ],
   "notify": {
     "popup": true,
     "sound": true,
     "tray": true,
+    "repopup": true,
     "webhook": "",
     "webhook_kind": "wecom",
     "cooldown": 300
