@@ -17,11 +17,10 @@ import time
 import cv2
 
 from .config import (CHECK_ORDER, KIND_FREEZE, KIND_SHORT, KIND_STATE,
-                     KIND_STAMP, KIND_TEXT, KIND_NAMES)
+                     KIND_TEXT, KIND_NAMES)
 from .vision import roi as roi_mod
 from .vision.freeze import ST_BLOCKED, FreezeJudge
 from .vision.tstack import FrameStack
-from .vision.stamp import ST_OK, ST_SAME, ST_STUCK, ST_UNREAD, StampJudge
 from .vision.state import (MODE_REF, ST_ABSENT, ST_DIFF, ST_IN, ST_MATCH, ST_OUT,
                            ST_UNKNOWN, StateJudge)
 from .vision.text import ST_ABSENT, ST_FOUND, ST_IDLE, TextJudge
@@ -32,9 +31,9 @@ LEVEL_WARN = '警告'
 LEVEL_INFO = '信息'
 LEVEL_RECOVER = '恢复'
 
-# 有"静默时长"语义的判据：卡死（画面不动）与指令时间（值不变）。
+# 有"静默时长"语义的判据：只有卡死（画面一动不动）。
 # 汇总行用它来显示"距报警还有多久"，文字/状态判据没有这个概念。
-_SILENCE_KINDS = (KIND_FREEZE, KIND_STAMP)
+_SILENCE_KINDS = (KIND_FREEZE,)
 
 
 class TaskRunner(object):
@@ -50,32 +49,36 @@ class TaskRunner(object):
 
         timing = cfg.get('timing', {})
         judge_cfg = cfg.get('judge', {})
-        T_s = float(timing.get('T_s', 5))
-        self._T_s = T_s             # "跟随采样周期"的那条判据要用它当节拍
+        # V8：采样时间跟着任务走。没有写就退回全局镜像值（老配置/脚本）。
+        T_s = float(task.get('T_s') or timing.get('T_s', 5) or 5)
+        self._T_s = T_s             # "跟随采样周期"的那些判据要用它当节拍
         self.cooldown = float(task.get('cooldown',
                                        (cfg.get('notify') or {}).get('cooldown', 300)))
         self._last = {}            # (kind, level) -> 上次提醒时间
         self._live_state = {}      # kind -> ('alarm'|'warn', 说明) 当前异常态
 
-        # 独立节拍：状态（压板）、文字（OCR）、指令时间不必每 T_s 秒跑一次。
-        #   压板是保持型状态，1 分钟一条调度指令，改变后一直保持，30 秒看一次足够；
-        #   文字与指令时间都走 OCR，一次 60~330ms，降频对 CPU 更友好。
-        # 卡死判据不进这张表——它靠相邻采样算帧差，必须跟 T_s。
+        # 独立节拍：状态（压板）与文字（OCR）不必每个采样周期都跑。
+        #   压板是保持型状态，1 分钟一条调度指令，改变后一直保持；
+        #   文字要走 OCR，一次几百毫秒，降频对 CPU 更友好。
+        # 卡死判据不进这张表——它靠相邻采样算帧差，必须跟本任务的 T_s。
         self._every = {
             KIND_STATE: float(timing.get('state_every', 0) or 0),
             KIND_TEXT: float(timing.get('text_every', 0) or 0),
-            KIND_STAMP: float(timing.get('stamp_every', 0) or 0),
         }
-        # 单个区域可以覆盖全局间隔（0 = 跟随全局）：
-        # 指令时间判据每块区域框的位置不同，刷新快慢也不一样，
-        # 现场常要个别区域单独设一个节拍。
-        for kind in (KIND_STATE, KIND_TEXT, KIND_STAMP):
+        # 单个区域可以覆盖全局间隔（0 = 跟随本任务的采样周期）：
+        # 每块区域框的位置不同，刷新快慢也不一样，现场常要个别区域单独设节拍。
+        for kind in (KIND_STATE, KIND_TEXT):
             ov = float((self.checks.get(kind) or {}).get('every', 0) or 0)
             if ov > 0:
                 self._every[kind] = ov
         self._last_run = {}        # kind -> 上次真正跑判据的时间
         self._held = {}            # kind -> 上次判据原始返回值（跳帧时沿用）
         self._held_v = {}          # kind -> 上次给界面的 check_verdict
+        self._last_verdict = None  # 上次汇总结果（没到采样点时原样返回）
+        # 任务级采样闸：每条任务按自己的 T_s 采样，互不牵扯。
+        # 以前全局只有一个 T_s，改采样周期等于把所有任务一起改，现场没法
+        # "卡死 5 秒看一次、压板 30 秒看一次"。
+        self._last_sample = None
 
         self.judges = {}
         for kind in CHECK_ORDER:
@@ -85,7 +88,7 @@ class TaskRunner(object):
             self.judges[kind] = self._build(kind, c, T_s, judge_cfg, timing)
         # 主判据：曲线与进度条用第一条，避免多判据时曲线来回跳
         self.primary = next(iter(self.judges), None)
-        # 只有"读画面内容"的判据（状态/文字/指令时间）才吃时域叠加；
+        # 只有"读画面内容"的判据（状态/文字）才吃时域叠加；
         # 卡死判据吃不得——它要的就是相邻采样之间的真实差分，叠加等于把
         # 差异提前抹平，会把卡死判成正常。
         self.use_stack = any(k != KIND_FREEZE for k in self.judges)
@@ -107,32 +110,26 @@ class TaskRunner(object):
         if kind == KIND_FREEZE:
             return FreezeJudge(
                 name=self.name, T_s=T_s,
-                D=float(c.get('D', timing.get('D_default', 120))),
+                D=float(c.get('D', 121)),
                 T_pix=float(judge_cfg.get('T_pix', 12)),
                 R_move=float(judge_cfg.get('R_move', 0.015)),
                 T_luma=float(judge_cfg.get('T_luma', 18)),
                 T_std=float(judge_cfg.get('T_std', 3)))
         if kind == KIND_STATE:
+            # 配置里存的是"判断时长 D（秒）"，判据要的是"连续几次一致"。
+            # 换算用本任务的采样周期：D=30、T_s=10 就是连续 3 个采样周期，
+            # 和以前 debounce=3 完全等价，但用户填的是秒，换 T_s 时不用再算。
+            d = float(c.get('D', 30))
+            deb = max(1, int(round(d / max(1.0, T_s))))
             return StateJudge(
                 name=self.name,
                 expect=c.get('expect', '投入'),
-                debounce=int(c.get('debounce', 2)),
+                debounce=deb,
                 min_ratio=float(c.get('min_ratio', 0.02)),
                 colors=c.get('colors'),
                 mode=c.get('mode', 'color'),
                 ref=c.get('ref', ''),
                 ref_threshold=float(c.get('ref_threshold', 0.25)))
-        if kind == KIND_STAMP:
-            j = StampJudge(
-                name=self.name,
-                field=c.get('field', 'time'),
-                D=float(c.get('D', timing.get('D_default', 120))),
-                samples=int(c.get('samples', 2)),
-                pattern=c.get('pattern', ''),
-                tolerance=int(c.get('tolerance', 0) or 0))
-            # 告知采样间隔，判据据此把"变化时刻"回溯得更准
-            j.set_interval(T_s)
-            return j
         return TextJudge(
             name=self.name,
             mode=c.get('mode', 'template'),
@@ -158,6 +155,8 @@ class TaskRunner(object):
         self._last_run = {}
         self._held = {}
         self._held_v = {}
+        self._last_verdict = None
+        self._last_sample = None
 
     def _healthy(self, kind, state):
         """给界面用的三值健康度：True 正常 / False 异常 / None 无法判断。"""
@@ -177,14 +176,6 @@ class TaskRunner(object):
                 # 都要当作异常处理（不能只是"无法判断"安静地过去）。
                 return False
             return None            # 只剩初始化：等去抖
-        if kind == KIND_STAMP:
-            if state == ST_STUCK:
-                return False
-            if state in (ST_OK, ST_SAME):
-                return True
-            # 读不出值：画面本身的问题（模糊/遮挡/框错），由卡死判据报遮挡，
-            # 这里不当成业务异常，但也不算"正常"，界面显示黄色提示。
-            return None
         if state == ST_IDLE:
             return True
         if state == ST_FOUND:
@@ -214,7 +205,7 @@ class TaskRunner(object):
             'silence': float(v.get('silence') or 0.0),
             'countdown': float(v.get('countdown') or 0.0),
             'text': v.get('text') or '',      # OCR 识别原文，测试台用来当证据看
-            'value': v.get('value') or '',    # 抽出来的业务值（指令时间/遥测）
+            'value': v.get('value') or '',    # 判据抽出来的业务值（留作扩展）
             # 卡死判据的区域文字证据（可视化用）；其它判据为空 dict
             'evidence': v.get('evidence') or {},
             'alarm': bool(v.get('alarm')),
@@ -236,7 +227,7 @@ class TaskRunner(object):
     def _skip(self, kind, now, force=False):
         """这个判据本轮是否该跳过（还没到它的检测间隔）。
 
-        间隔配成 0 的含义是"跟随采样周期 T_s"——状态/文字/指令时间本来就是
+        间隔配成 0 的含义是"跟随采样周期 T_s"——状态/文字本来就是
         "每 T_s 秒看一眼"。这里曾写成"0 = 不跳过，于是每帧都判"，后果很重：
         回放 30fps 视频时文字判据每帧都跑一次 OCR，实测 1837 ms/帧，
         画面直接卡成幻灯片，进度条也拖不动。判据准不准之前先得让它跑得动。
@@ -260,21 +251,30 @@ class TaskRunner(object):
         # 但"尽快"也得有下限——这些状态可能长期不消失（比如区域框错了，
         # 一直读不出值），无节制地逐帧重判会把回放拖死，所以最多 1 秒一次。
         st = (self._held_v.get(kind) or {}).get('state')
-        if st in ('warmup', ST_UNKNOWN, ST_ABSENT, ST_UNREAD):
+        if st in ('warmup', ST_UNKNOWN, ST_ABSENT):
             return (now - last) >= min(every, 1.0)
         return True
 
     def update(self, frame_bgr, now, stack=None, force=False):
         """返回 (verdict, [events])。
 
-        stack：时域帧缓冲（见 vision/tstack.py）。状态/文字/指令时间这三类
-        判据改吃"最近若干帧按同一块 ROI 取中位数"的图，压掉 h264 块噪声，
+        stack：时域帧缓冲（见 vision/tstack.py）。状态/文字两类判据改吃
+        "最近若干帧按同一块 ROI 取中位数"的图，压掉 h264 块噪声，
         深底小红字的识别率实测从 5/12 提到 8/12。卡死判据仍用原始帧。
         叠加图惰性求值：这一拍全是跳帧（还没到检测间隔）时就一个字都不算。
-        force：无视检测间隔，本帧全部判据都判一次（测试台的手动检测）。
+        force：无视采样节拍与检测间隔，本帧全部判据都判一次（测试台手动检测）。
+
+        采样闸（V8）：每条任务按自己的 T_s 采样。没到点就直接沿用上次结论，
+        但"重复提醒"照常按冷却时间走 —— 否则把某条任务的 T_s 设成 60 秒，
+        它持续异常时的重复提醒也会被拖成 60 秒一次。
         """
         if not self.enabled or not self.judges:
             return self._idle(), []
+
+        if not force and self._last_sample is not None \
+                and (now - self._last_sample) < self._T_s:
+            return self._held_verdict(now)
+        self._last_sample = now
 
         roi = roi_mod.crop(frame_bgr, self.rect)
         if roi.size == 0:
@@ -313,7 +313,20 @@ class TaskRunner(object):
             self._emit(kind, v, now, events)
 
         verdict = self._aggregate(out)
+        self._last_verdict = verdict
         return verdict, events
+
+    def _held_verdict(self, now):
+        """还没到本任务的采样点：沿用上次结论，但重复提醒照旧按冷却时间走。
+
+        直接返回 _idle() 会让界面一闪一闪地变成"已停用"，所以缓存上一次的
+        完整判定结果；判据本身这一拍不再跑，省下来的 CPU 正是"每任务独立
+        采样时间"的意义。
+        """
+        events = []
+        for kind, v in self._held.items():
+            self._emit(kind, v, now, events)
+        return (self._last_verdict or self._idle()), events
 
     # ------------------------------------------------------------------
     def _freeze_evidence(self, roi, v, judge, now, stack, stack_on):
@@ -382,23 +395,18 @@ class TaskRunner(object):
         """曲线指标：跟着"主判据"走，和界面上的曲线标题、进度条口径一致。
 
         这里以前取的是"当前最严重那条判据"的 ratio，会出现两种难看的错位：
-          · 标题写着"变化率"，画出来的却是 0——因为真正有问题的是指令判据，
-            而指令判据的原始 ratio 恒为 0（它不是像素判据）；
+          · 标题写着"变化率"，画出来的却是 0——因为真正有问题的是另一条判据，
+            而那条判据的原始 ratio 恒为 0（它不是像素判据）；
           · 标题和数值来自两条不同的判据，看曲线时得先猜它在说什么。
         现在统一按主判据取：
           · 卡死 -> 变化率（帧差比例，越低越像卡死）
           · 状态 -> 颜色占比
           · 文字 -> 相似度
-          · 指令 -> 静默时长（秒，越大越像"指令没再下发"）
-        指令判据用"静默秒数"而不是比例：它本来就是时间量纲，
-        画出来是一条随时间爬升的线，碰到判定时长就报警，一眼能看懂。
         """
         primary = self.primary
         for c in order:
             if c['kind'] != primary:
                 continue
-            if primary == KIND_STAMP:
-                return float(c.get('silence') or 0.0)
             return float(c.get('ratio') or 0.0)
         # 主判据这一拍没出结果（刚初始化/区域无效）：退回第一条
         return float(order[0].get('ratio') or 0.0) if order else 0.0
@@ -499,14 +507,6 @@ class TaskRunner(object):
                 return ('alarm', '压板状态无法确认（既非投入也非退出，'
                                 '请检查框选区域与画面亮度）')
             return None
-        if kind == KIND_STAMP:
-            if state == ST_STUCK:
-                return ('alarm', '指令未下发：画面上的值已 %.0f 秒没有变化'
-                        '（判定时长 %.0f 秒）'
-                        % (float(v.get('silence') or 0), float(self.judges[kind].D)))
-            if state == ST_UNREAD:
-                return ('warn', '读不出指令时间，可能是画面模糊、区域框错或被遮挡')
-            return None
         if state == ST_FOUND:
             return ('alarm', '监测到指定文字：%s' % self.name)
         return None
@@ -519,8 +519,6 @@ class TaskRunner(object):
             if state == ST_MATCH:
                 return '已回到与正确状态图一致'
             return '压板状态已恢复（当前%s）' % (state or '—')
-        if kind == KIND_STAMP:
-            return '指令时间已恢复更新（当前%s）' % (v.get('value') or '—')
         return '指定文字已消失'
 
     def _emit(self, kind, v, now, events):
@@ -565,7 +563,7 @@ class TaskRunner(object):
         # 采样周期只决定多久发现一次，不该把报警时间往后推一个 T_s。
         self._last[key] = now
         ts = now
-        if first and kind in (KIND_FREEZE, KIND_STAMP):
+        if first and kind == KIND_FREEZE:
             try:
                 ts = float(v.get('trigger_t') or now)
             except (TypeError, ValueError):
@@ -609,6 +607,15 @@ class Monitor(object):
             results[t.id] = v
             events.extend(evs)
         return {'t': now, 'tasks': results, 'events': events}
+
+    def tick(self):
+        """采集循环该以多快的节拍把帧喂进来。
+
+        V8 起每条任务有自己的 T_s，判据自己按 T_s 节流；采集循环只需要按
+        "最快那条任务"的节拍走，慢了就会让 T_s 小的任务缺采样。
+        """
+        ts = [t._T_s for t in self.tasks if t.enabled and t.judges]
+        return min(ts) if ts else 5.0
 
     def enabled_count(self):
         return sum(1 for t in self.tasks if t.enabled)

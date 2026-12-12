@@ -94,7 +94,7 @@ def _make_cfg():
         cv2.imencode('.png', img)[1].tofile(tpl)
     cfg = {
         'version': 3,
-        'timing': {'T_s': 5, 'D_default': 120, 'fps': 10},
+        'timing': {'T_s': 5, 'fps': 10},
         'judge': {'T_pix': 12, 'R_move': 0.015, 'T_luma': 18, 'T_std': 3},
         'source': {'type': 'replay',
                    'replay': {'path': VIDEO, 'speed': 20}},
@@ -112,7 +112,7 @@ def _make_cfg():
                                  'threshold': 0.80}}},
             {'id': 't2', 'name': 'AGC压板', 'enabled': True, 'cooldown': 300,
              'rect': [0.560, 0.060, 0.120, 0.150],
-             'checks': {'state': {'on': True, 'expect': '投入', 'debounce': 2}}},
+             'checks': {'state': {'on': True, 'expect': '投入', 'D': 15}}},
             {'id': 't3', 'name': '告警文字', 'enabled': True, 'cooldown': 300,
              'rect': [0.0719, 0.6167, 0.2656, 0.1222],
              'checks': {'text': {'on': True, 'mode': 'ocr', 'keyword': '事故总'}}},
@@ -648,7 +648,7 @@ def main():
     # 15) 状态判据：上传"正确状态"图后按图比对
     #     —— 正常/曝光漂移要判"一致"，真的变了才判"偏离"并报警；
     #        配置弹窗、任务行标签、配置落盘三处都要跟得上
-    from ..config import KIND_STATE, make_task
+    from ..config import KIND_FREEZE, KIND_STATE, make_task
     from ..runner import Monitor
     from ..ui.task_dialog import TaskDialog
     from ..ui.test_dialog import (DemoPattern, RECT_REMOTE, _norm, demo_ref_path,
@@ -662,10 +662,13 @@ def main():
     pat.tripped = False
     bright = np.clip(bgr_ok.astype(np.float32) * 1.18, 0, 255).astype(np.uint8)
 
+    # T_s 必须和下面 timing 里的 2 秒一致：判据的"去抖几个周期"是按
+    # 任务级 T_s 换算的，任务上写 10 秒会让后三次 step 全被采样闸挡掉，
+    # 状态一直停在 warmup。
     task_ref = make_task('s1', '远方压板(参考图)', _norm(RECT_REMOTE),
                          {KIND_STATE: {'on': True, 'mode': 'ref', 'ref': ref,
-                                       'ref_threshold': 0.25, 'debounce': 1}})
-    cfg_ref = {'timing': {'T_s': 2, 'D_default': 120}, 'judge': {},
+                                       'ref_threshold': 0.25, 'D': 2}}, T_s=2)
+    cfg_ref = {'timing': {'T_s': 2}, 'judge': {},
                'notify': {'cooldown': 0}, 'tasks': [json.loads(json.dumps(task_ref))]}
     mon = Monitor(cfg_ref)
     mon.step(bgr_ok, 0)
@@ -822,39 +825,56 @@ def main():
              '是' if conf == [first_tid] else '否',
              'PASS' if ok_zoom else 'FAIL'))
 
-    # 18) 判据独立节拍：设置页能存，测试台必须回到逐帧
-    #     现场前提：调度指令一分钟一条，压板 30 秒看一次足够；但测试台点
-    #     "压板退出"要立刻有反应，否则没法验证功能——这两处必须解耦。
+    # 18) 时间参数的位置（V8）：采样时间与判断时长只在任务里，系统设置里没有。
+    #     现场原话："D 改不了，改完又变回 121"——根因就是全局那份 D 只是新任务
+    #     的初值，老任务的 D 写进配置后就不读它了。现在从界面上彻底分开：
+    #       · 系统设置只剩像素阈值，采样周期 / 默认判定时长 / 判据间隔都没了；
+    #       · 报警间隔下限 1 分钟（10 秒重弹会被当成"弹窗关不掉"）；
+    #       · 任务弹窗里 卡死 D ≥ 121 且 ≥3×T_s，状态 D ≥ 3×T_s。
     from ..ui.settings_dialog import SettingsDialog
     from ..ui.test_dialog import TestDialog
 
     sdlg = SettingsDialog(win.cfg, False, getattr(win, 'cfg_path', ''))
-    sdlg.sp_state_every.setValue(30)
-    sdlg.sp_text_every.setValue(60)
+    app.processEvents()
+    gone = [n for n in ('sp_ts', 'sp_d', 'sp_state_every',
+                        'sp_text_every', 'sp_stamp_every') if hasattr(sdlg, n)]
+    cool_min = sdlg.sp_cooldown.minimum()
     got = sdlg.result_cfg()
-    set_ok = (got['timing']['state_every'] == 30
-              and got['timing']['text_every'] == 60)
+    keep_ok = ('T_s' in (got.get('timing') or {})
+               and 'D_default' not in (got.get('timing') or {}))
     sdlg.deleteLater()
+    app.processEvents()
 
-    win.cfg.setdefault('timing', {})['state_every'] = 30
-    win.cfg.setdefault('timing', {})['text_every'] = 60
     tdlg = TestDialog(win)
     app.processEvents()
     tdlg._stop()
-    every = {}
-    if tdlg.monitor is not None:
-        for t in tdlg.monitor.tasks:
-            every.update(getattr(t, '_every', {}) or {})
-    td_ok = tdlg.monitor is not None and every and all(v == 0 for v in every.values())
+    ts_list = [getattr(t, '_T_s', 0) for t in (tdlg.monitor.tasks
+                                               if tdlg.monitor is not None else [])]
+    td_ok = bool(ts_list) and all(abs(v - 2.0) < 1e-6 for v in ts_list)
     tdlg.deleteLater()
     app.processEvents()
-    win.cfg.setdefault('timing', {})['state_every'] = 0
-    win.cfg.setdefault('timing', {})['text_every'] = 0
 
-    ok_beat = set_ok and td_ok
-    print('[18] 判据独立节拍：设置页存值=%s 测试台强制逐帧=%s（%s）  %s'
-          % ('是' if set_ok else '否', '是' if td_ok else '否',
-             every or '无任务', 'PASS' if ok_beat else 'FAIL'))
+    # 任务弹窗：卡死 D 下限必须跟着 T_s 走（121 与 3×T_s 取大）
+    tprobe = TaskDialog(make_task('probe', '时间下限', [0.1, 0.1, 0.2, 0.2],
+                                  {KIND_FREEZE: {'on': True, 'D': 121}}, T_s=60),
+                        win.cfg)
+    app.processEvents()
+    d_min = tprobe.sp_d.minimum()
+    g_min = tprobe.sp_gs_d.minimum()
+    tprobe.sp_task_ts.setValue(10)
+    app.processEvents()
+    d_min10 = tprobe.sp_d.minimum()
+    g_min10 = tprobe.sp_gs_d.minimum()
+    tprobe.close()
+    app.processEvents()
+    lim_ok = (d_min == 180 and g_min == 180 and d_min10 == 121 and g_min10 == 30)
+
+    ok_beat = (not gone) and cool_min == 60 and keep_ok and td_ok and lim_ok
+    print('[18] 时间参数只在任务里：设置页已移除%s 报警间隔下限=%ds 保留镜像=%s '
+          '测试台任务 T_s=%s 卡死D下限(T_s60/10)=%d/%d 状态D下限=%d/%d  %s'
+          % (gone or '（是）', cool_min, '是' if keep_ok else '否',
+             ('%.0f' % ts_list[0]) if ts_list else '无',
+             d_min, d_min10, g_min, g_min10, 'PASS' if ok_beat else 'FAIL'))
 
     # 19) 测试台新增的状态故障下拉：三种"不只是压板变色"的异常都要出严重告警
     from ..ui.test_dialog import TestDialog
@@ -876,7 +896,8 @@ def main():
         # 它的告警会落在下一项断言的捕获列表里——实测就是"trip 0 条、
         # unknown 里却多出一条上一项的偏离"。手动 tick 是同步的，等干净了就完全可复现。
         _settle_tb(td2)
-        # 3 次就够：状态判据 debounce=1，第一次就定性；留着余量给去抖。
+        # 3 次就够：状态判据 D=15s、采样 5s（3 个周期），第一次就定性；
+        # 多跑两次是留给"切故障后首帧落地"的余量。
         for _ in range(3):
             td2._tick(manual=True)
             app.processEvents()

@@ -115,13 +115,18 @@ class TaskRow(QFrame):
         checks = (task or {}).get('checks') or {}
         parts = []
 
+        f = checks.get('freeze') or {}
+        if f.get('on'):
+            parts.append('卡死：D=%ds' % int(f.get('D', 121)))
+
         s = checks.get('state') or {}
         if s.get('on'):
             if s.get('mode') == 'ref':
                 parts.append('状态：参考图' if (s.get('ref') or '').strip()
                              else '状态：待上传图')
             else:
-                parts.append('状态：%s' % (s.get('expect') or '投入'))
+                parts.append('状态：%s D=%ds'
+                             % (s.get('expect') or '投入', int(s.get('D', 30))))
 
         c = checks.get('text') or {}
         if c.get('on'):
@@ -135,13 +140,6 @@ class TaskRow(QFrame):
                                             '%s 等%d项' % (kw[0], len(kw))))
             else:
                 parts.append('文字：模板' if c.get('template') else '文字：待取模板')
-
-        m = checks.get('stamp') or {}
-        if m.get('on'):
-            from ..vision.stamp import FIELD_LABELS
-            parts.append('指令：%s D=%ds' % (
-                FIELD_LABELS.get(m.get('field', 'time'), '时刻'),
-                int(m.get('D', 120))))
 
         return '　'.join(parts)
 

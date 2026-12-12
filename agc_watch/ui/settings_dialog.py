@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog,
                                QStackedWidget, QTabWidget, QVBoxLayout,
                                QWidget)
 
+from ..config import MIN_COOLDOWN
 from ..source import SOURCE_TYPES
 
 RESOLUTIONS = [('1280 x 720', (1280, 720)), ('1920 x 1080', (1920, 1080)),
@@ -282,47 +283,11 @@ class SettingsDialog(QDialog):
 
         form = QFormLayout()
         form.setSpacing(8)
-        self.sp_ts = QSpinBox()
-        self.sp_ts.setRange(2, 600)
-        self.sp_ts.setSuffix(' 秒')
-        self.sp_ts.valueChanged.connect(self._update_delay_hint)
-        form.addRow('采样周期 T_s', self.sp_ts)
 
-        self.sp_d = QSpinBox()
-        self.sp_d.setRange(30, 600)
-        self.sp_d.setSingleStep(10)
-        self.sp_d.setSuffix(' 秒')
-        self.sp_d.valueChanged.connect(self._update_delay_hint)
-        form.addRow('默认判定时长 D', self.sp_d)
-
-        # 这两项只影响"多久看一次"，不影响报警本身：
-        # 到点时该报还是立刻报，只是检查的频次降低了。
-        self.sp_state_every = QSpinBox()
-        self.sp_state_every.setRange(0, 300)
-        self.sp_state_every.setSingleStep(5)
-        self.sp_state_every.setSpecialValueText('跟随采样周期')
-        self.sp_state_every.setSuffix(' 秒')
-        self.sp_state_every.setToolTip('状态（压板）判据多久检查一次。0 = 每个采样周期都查。')
-        form.addRow('状态判据间隔', self.sp_state_every)
-
-        self.sp_text_every = QSpinBox()
-        self.sp_text_every.setRange(0, 600)
-        self.sp_text_every.setSingleStep(10)
-        self.sp_text_every.setSpecialValueText('跟随采样周期')
-        self.sp_text_every.setSuffix(' 秒')
-        self.sp_text_every.setToolTip('文字判据多久跑一次（OCR 单次 60~330 毫秒，降频可省 CPU）。'
-                                      '0 = 每个采样周期都跑。')
-        form.addRow('文字判据间隔', self.sp_text_every)
-
-        self.sp_stamp_every = QSpinBox()
-        self.sp_stamp_every.setRange(0, 600)
-        self.sp_stamp_every.setSingleStep(5)
-        self.sp_stamp_every.setSpecialValueText('跟随采样周期')
-        self.sp_stamp_every.setSuffix(' 秒')
-        self.sp_stamp_every.setToolTip('指令时间判据多久跑一次（要 OCR，比帧差慢）。'
-                                       '0 = 每个采样周期都跑。')
-        form.addRow('指令判据间隔', self.sp_stamp_every)
-
+        # V8：采样周期 T_s 与判定时长 D 已经搬到"每个任务"里（任务配置弹窗的
+        # 基本页 / 各判据页）。这里再放一份只会互相打架——原来那份"默认 D"
+        # 只是新任务的初值，老任务写进配置后就不读了，改了看着没反应，
+        # 现场的原话就是"D 改不了，改完又变回 121"。
         self.sp_tpix = QSpinBox()
         self.sp_tpix.setRange(4, 60)
         form.addRow('像素差阈值 T_pix', self.sp_tpix)
@@ -348,7 +313,7 @@ class SettingsDialog(QDialog):
         self.sp_stack.setSpecialValueText('关闭')
         self.sp_stack.setSuffix(' 帧')
         self.sp_stack.setToolTip(
-            '状态 / 文字 / 指令时间三类判据，在识别前先把最近几帧按同一块区域'
+            '状态 / 文字两类判据，在识别前先把最近几帧按同一块区域'
             '逐像素取中位数，再交给判据。\n'
             '作用：压掉视频压缩带来的块噪声，深色底上的小红字边缘更干净。\n'
             '不是提高分辨率——源画面只有 960×544 的话，放大也造不出细节。\n'
@@ -356,13 +321,10 @@ class SettingsDialog(QDialog):
         form.addRow('多帧叠加', self.sp_stack)
         lay.addLayout(form)
 
-        self.lbl_delay = _hint('')
-        lay.addWidget(self.lbl_delay)
-        lay.addWidget(_hint('判定时长只对"数据卡死"生效，可在每个任务的配置里单独调。'))
-        lay.addWidget(_hint('压板这类状态是保持型的，30 秒看一次就够；卡死必须跟着采样周期'
-                            '密集看帧差，所以两者分开设。'))
-        lay.addWidget(_hint('指令时间判据要跑 OCR（单次约 250~330 毫秒），一分钟才变一次时'
-                            '把间隔设成 30~60 秒能省不少 CPU。'))
+        # 采样时间与判定时长都在任务里，这一页只剩"怎么看像素"的阈值。
+        lay.addWidget(_hint('采样时间 T_s 与各判据的判断时长 D 不在这一页：'
+                            '打开任意任务的配置弹窗，基本页设采样时间，'
+                            '卡死 / 状态页各设自己的判断时长。'))
         lay.addWidget(_hint('多帧叠加：把最近几帧按 ROI 取中位数，压掉视频块噪声，'
                             '深底小字更干净。它提高采样质量，不是分辨率。'))
         lay.addStretch(1)
@@ -395,7 +357,9 @@ class SettingsDialog(QDialog):
         form.addRow('接口类型', self.cmb_hook_kind)
 
         self.sp_cooldown = QSpinBox()
-        self.sp_cooldown.setRange(10, 3600)
+        # 下限 1 分钟：10 秒重弹会让值班觉得"弹窗关不掉"，也确实是同一件事
+        # 反复打断人。异常出现的那一刻照旧立刻报警，不受这个值影响。
+        self.sp_cooldown.setRange(MIN_COOLDOWN, 3600)
         self.sp_cooldown.setSingleStep(30)
         self.sp_cooldown.setSuffix(' 秒')
         self.sp_cooldown.setToolTip('异常出现的那一刻立刻报警（不受这个值影响）。\n'
@@ -496,15 +460,6 @@ class SettingsDialog(QDialog):
         if path:
             self.ed_logs.setText(path)
 
-    def _update_delay_hint(self):
-        ts = self.sp_ts.value()
-        d = self.sp_d.value()
-        note = (getattr(self, 'cfg', {}) or {}).get('timing', {}).get('T_s_note', '')
-        self.lbl_delay.setText(
-            '卡死报警时间 = 画面静止开始 + D = %d 秒（D=%d）。采样每 %d 秒看一次，'
-            '只决定多久发现，日志首报时间已回溯到真实达到时刻，不再加一个采样周期。%s'
-            % (d, d, ts, ('　⚠ ' + note) if note else ''))
-
     def _test_webhook(self):
         url = self.ed_hook.text().strip()
         if not url:
@@ -553,14 +508,6 @@ class SettingsDialog(QDialog):
         self.sp_speed.setValue(float(rp.get('speed', 6)))
 
         self.ed_stream.setText((src.get('stream') or {}).get('url', ''))
-
-        t = cfg.get('timing', {})
-        self.sp_ts.setValue(int(t.get('T_s', 5)))
-        self.sp_d.setValue(int(t.get('D_default', 120)))
-        self.sp_state_every.setValue(int(t.get('state_every', 0) or 0))
-        self.sp_text_every.setValue(int(t.get('text_every', 0) or 0))
-        self.sp_stamp_every.setValue(int(t.get('stamp_every', 0) or 0))
-        self._update_delay_hint()
 
         j = cfg.get('judge', {})
         self.sp_tpix.setValue(int(j.get('T_pix', 12)))
@@ -616,12 +563,9 @@ class SettingsDialog(QDialog):
 
         src.setdefault('stream', {})['url'] = self.ed_stream.text().strip()
 
-        t = cfg.setdefault('timing', {})
-        t['T_s'] = self.sp_ts.value()
-        t['D_default'] = self.sp_d.value()
-        t['state_every'] = self.sp_state_every.value()
-        t['text_every'] = self.sp_text_every.value()
-        t['stamp_every'] = self.sp_stamp_every.value()
+        # timing 段不再由界面维护：T_s / D 都在任务上，这里只保留 config 里
+        # 那几项"跟随采样周期"的默认值（0），别在这里写回任何时间参数，
+        # 否则会把任务级的设置覆盖掉。
 
         j = cfg.setdefault('judge', {})
         j['T_pix'] = self.sp_tpix.value()

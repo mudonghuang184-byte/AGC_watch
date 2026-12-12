@@ -19,7 +19,6 @@
   16 OCR 增强     -> 形近字/长词容错，深底亮字多路可认
  17 状态判据降频 -> 30 秒看一次不漏报不误报，填 0 恢复逐帧
  18 静态屏与时间轴 -> 纯色静止报卡死且时间=D；混叠自动规避；三类状态异常告警
- 19 指令时间判据 -> 值在变不误报；值停住按 D 报警且时间回溯；
                      OCR 抖动不掩盖卡死；读不出值不误报
 """
 
@@ -208,7 +207,7 @@ def suite_tasks():
             {'id': 'a', 'name': '计数', 'enabled': True, 'rect': FR, 'cooldown': 0,
              'checks': {'freeze': {'on': True, 'D': 30}}},
             {'id': 'b', 'name': '压板', 'enabled': True, 'rect': SR, 'cooldown': 0,
-             'checks': {'state': {'on': True, 'expect': '投入', 'debounce': 2}}},
+             'checks': {'state': {'on': True, 'expect': '投入', 'D': 10}}},
             {'id': 'c', 'name': '告警文字', 'enabled': True, 'rect': TR, 'cooldown': 0,
              'checks': {'text': {'on': True, 'mode': 'template', 'template': TPL,
                                  'threshold': 0.7}}},
@@ -437,7 +436,7 @@ def suite_state_ref():
             'tasks': [{'id': 'r', 'name': '参考图', 'enabled': True, 'rect': R,
                        'cooldown': 0,
                        'checks': {'state': {'on': True, 'mode': 'ref', 'ref': ref,
-                                            'ref_threshold': 0.25, 'debounce': 2}}}],
+                                            'ref_threshold': 0.25, 'D': 10}}}],
         }
 
         def run(plan):
@@ -589,7 +588,7 @@ def suite_slowbeat():
             'notify': {'cooldown': 0},
             'tasks': [make_task('s1', 'AGC压板', [0, 0, 1, 1], {
                 KIND_STATE: {'on': True, 'mode': 'color', 'expect': '投入',
-                             'debounce': 2}})],
+                             'D': 10}}, T_s=5)],
         }
 
     def play(every, switch_at, total=180):
@@ -634,7 +633,10 @@ def suite_static_and_timing():
     judge = {'T_pix': 12, 'R_move': 0.015, 'T_luma': 18, 'T_std': 3}
 
     def cfg_for(task, D=30):
-        return {'timing': {'T_s': 5, 'D_default': D, 'state_every': 0,
+        # 任务级 T_s 必须和这里的 timing.T_s 对齐：判据换算"去抖几个周期"
+        # 用的是任务上的 T_s，两边不一致会让下面几条断言的时刻整体漂移。
+        task['T_s'] = 5.0
+        return {'timing': {'T_s': 5, 'state_every': 0,
                            'text_every': 0},
                 'judge': dict(judge), 'notify': {'cooldown': 0}, 'tasks': [task]}
 
@@ -666,17 +668,19 @@ def suite_static_and_timing():
     # 3) 混叠点在参数入口自动避开，用户不需要记规则
     vals = [(60, 59), (120, 119), (30, 30), (59, 59)]
     ok_period = all(safe_sample_period(a) == b for a, b in vals)
-    raw_cfg = {'timing': {'T_s': 60}}
+    #    V8 起 T_s 在任务上，所以这里也按任务验：60 -> 59 且留痕。
+    raw_cfg = {'timing': {'T_s': 60},
+               'tasks': [make_task('z', '混叠', [0, 0, 1, 1], {}, T_s=60)]}
     normalize_timing(raw_cfg)
-    ok_norm = (raw_cfg['timing']['T_s'] == 59
-               and bool(raw_cfg['timing'].get('T_s_note')))
+    ok_norm = (raw_cfg['tasks'][0]['T_s'] == 59
+               and bool(raw_cfg['tasks'][0].get('T_s_note')))
 
     # 4) 状态认不出 / 没上传参考图，都要发严重告警
     gray = np.full((120, 320, 3), 90, np.uint8)
     m3 = Monitor(cfg_for(make_task('u', '远方压板', [0, 0, 1, 1],
                                    {KIND_STATE: {'on': True, 'mode': 'color',
                                                  'expect': '投入',
-                                                 'debounce': 1}}, cooldown=0)))
+                                                 'D': 5}}, cooldown=0)))
     ev3, st3 = [], None
     for t in range(0, 31, 5):
         r = m3.step(gray, float(t))
@@ -691,7 +695,7 @@ def suite_static_and_timing():
                                    {KIND_STATE: {'on': True, 'mode': 'ref',
                                                  'ref': 'no_such_ref.png',
                                                  'ref_threshold': 0.25,
-                                                 'debounce': 1}}, cooldown=0)))
+                                                 'D': 5}}, cooldown=0)))
     ev4 = []
     for t in range(0, 31, 5):
         ev4.extend(m4.step(green, float(t))['events'])
@@ -704,165 +708,6 @@ def suite_static_and_timing():
           % ('18 静态屏与时间轴', first_ts, '是' if ok_block else '否',
              '是' if ok_period else '否', '是' if ok_norm else '否',
              '是' if ok_unknown else '否', '是' if ok_absent else '否',
-             'PASS' if ok else 'FAIL'))
-    return ok
-
-
-def suite_stamp():
-    """指令时间判据：OCR 抽值 -> 跨采样比对 -> 判定成立即报警。
-
-    这一项要守住三件事：
-      1. 值在变时绝不能报"指令未下发"（把活着的画面判成死的，比漏报更糟）；
-      2. 值停住时必须报，且首报时间回溯到"最后变化 + D"，不多加一个采样周期；
-      3. OCR 单点抖动不能掩盖卡死，也不能凭空制造卡死。
-
-    用假的 OCR 注入，不依赖系统识别引擎，所以离线也能跑。
-    """
-    from ..config import KIND_STAMP, make_task
-    from ..runner import Monitor
-    from ..vision.stamp import (ST_OK, ST_STUCK, ST_UNREAD, StampJudge,
-                                canonical_time, extract_values, pick_value)
-
-    # --- 抽值层 ---
-    ok_time = extract_values('下发 15:03:22 已执行', 'time') == ['15:03:22']
-    ok_shaped = canonical_time('15：O3：22') == '15:03:22'   # 形近字还原
-    # Windows OCR 在等宽字体上会把 "0" 认成带斜杠的 ø（实测遇到）。
-    # 不还原的后果不只是"这一位错了"：ø 不是数字，整串时刻匹配不上
-    # 时刻正则，只捞得到末尾 "3:22"，值被截断、比对结论就失真了。
-    ok_slash_zero = canonical_time('15：ø3：22') == '15:03:22'
-    # 量程过滤：Windows OCR 把 "0" 认成 "9" 时会读出 "15:93:22"，
-    # 分钟 93 不是钟点。这种假值必须挡掉，否则它混进比对会搅乱两个结论：
-    # 既可能把"值在变"当成噪声（卡死报不出来），
-    # 也可能把噪声当成变化（静默起点一直被重置）。
-    # 这里验的是"过滤"这一层（repair=False），修复那一层见 4d。
-    ok_range = (extract_values('15:93:22', 'time', repair=False) == []
-                and extract_values('15:03:22 15:99:01', 'time',
-                                   repair=False) == ['15:03:22']
-                and extract_values('25:03:22', 'time', repair=False) == []
-                and extract_values('15:03:60', 'time', repair=False) == [])
-    ok_num = extract_values('有功 12.5 MW', 'number') == ['12.5']
-    ok_pick = extract_values('15:03:10 15:03:22', 'time')[-1] == '15:03:22'
-    # 取值规则本身：时刻取"最晚的一个"，与它在列表里的排法无关。
-    ok_pickmax = (pick_value(extract_values('15:03:10 15:03:22', 'time')) == '15:03:22'
-                  and pick_value(extract_values('15:03:22 15:03:10', 'time')) == '15:03:22')
-    ok_custom = extract_values('ID-20260901-XYZ', 'custom',
-                               r'[A-Z]{2}-\d{8}-[A-Z]{3}') == ['ID-20260901-XYZ']
-    ok_extract = (ok_time and ok_shaped and ok_slash_zero and ok_range
-                  and ok_num and ok_pick and ok_pickmax and ok_custom)
-
-    class FakeOCR(object):
-        """按帧序列返回文本；用完重复最后一个。"""
-
-        def __init__(self, seq):
-            self.seq = list(seq)
-            self.i = 0
-
-        def __call__(self, roi):
-            t = self.seq[min(self.i, len(self.seq) - 1)]
-            self.i += 1
-            return t
-
-    def play(seq, D=30, samples=2, T_s=5, tol=0):
-        j = StampJudge('指令时间', D=D, samples=samples, tolerance=tol,
-                       ocr=FakeOCR(seq))
-        j.set_interval(T_s)
-        img = np.zeros((10, 10, 3), np.uint8)
-        alarms, states = [], []
-        t = 0.0
-        for _ in seq:
-            r = j.update(img, t)
-            states.append(r['state'])
-            if r['alarm']:
-                alarms.append((t, r['trigger_t']))
-            t += T_s
-        return alarms, states
-
-    # 1) 时标一直在跳 -> 绝不报警。
-    #    这一条特别关键：15:03:22 与 15:03:23 的相似度有 0.875，
-    #    若用相似度当判据会被当成"同一个值"，活着的画面反而被判成卡死。
-    al_live, st_live = play(['15:03:%02d' % (i % 60) for i in range(40)])
-    ok_live = not al_live and st_live[-1] == ST_OK
-
-    # 2) 值停住 -> 到 D 报警，首报时间回溯到"最后变化 + D"。
-    seq = ['15:03:%02d' % (i % 60) for i in range(20)] + ['15:03:19'] * 30
-    al_stuck, st_stuck = play(seq, D=30, samples=2)
-    trig = al_stuck[0][1] if al_stuck else None
-    ok_stuck = (len(al_stuck) == 1 and trig is not None
-                and 120 <= trig <= 130)
-
-    # 3) 卡死期间单点抖动 -> 判定不变，仍报在同一个时刻。
-    seq_jit = ['15:03:%02d' % (i % 60) for i in range(20)] + ['15:03:19'] * 40
-    seq_jit[24] = '15:03:99'          # 抖动一次，下一拍又读回原值
-    al_jit, _ = play(seq_jit, D=30, samples=2)
-    ok_jit = len(al_jit) == 1 and 120 <= al_jit[0][1] <= 130
-
-    # 4) 读不出值 -> 不误报卡死（画面问题交给遮挡/设备判据）
-    al_unread, st_unread = play([''] * 40, D=30)
-    ok_unread = not al_unread and ST_UNREAD in st_unread
-
-    # 4b) 时刻字段不吃字符容错。
-    #     钟表每秒钟都在走，"15:03:22 变成 15:03:23" 只差一个字符；
-    #     若允许错 1 位，这一格之差会被当成"没变"，
-    #     活着的画面反倒被判成"指令未下发"。实测容错=1 时误报 4 次。
-    al_tol1, _ = play(['15:03:%02d' % (i % 60) for i in range(40)],
-                      D=30, tol=1)
-    al_tol2, _ = play(['15:03:%02d' % (i % 60) for i in range(40)],
-                      D=30, tol=2)
-    ok_tol = not al_tol1 and not al_tol2
-
-    # 4c) 取时刻时取"最晚的一个"，而不是"最后一个"。
-    #     指令列表若新指令在上、旧的在下，取最后一个会一直读到最老那条，
-    #     它长时间不变 -> 活着的画面被判成指令停发。
-    #     这里让"新指令"每 5 秒往前推一格、旧指令固定不动：
-    #       取最晚 -> 读到新指令，值一直在变，不报警；
-    #       取最后 -> 读到旧指令，值永远不变，D 到点就误报卡死。
-    old = '15:02:00'
-    seq_order = ['15:03:%02d %s' % (i % 60, old) for i in range(40)]
-    al_order, st_order = play(seq_order, D=30)
-    ok_order = not al_order and st_order[-1] == ST_OK
-
-    # 4d) 量程修复：OCR 把带斜杠的 0 认成 9，读出 "15:93:22" 这种假钟点。
-    #     错一个字 -> 修回来；错两个字段以上（如 "99:99:99"）-> 不修，丢掉不算值，
-    #     因为那多半不是"时刻读错"，而是压根没读到时刻，硬修等于凭空造值。
-    ok_fix = (extract_values('15:93:22', 'time') == ['15:03:22']
-              and extract_values('99:99:99', 'time') == []
-              and extract_values('15:99:99', 'time') == [])
-    # 量程内的值绝不能被改动
-    ok_keep = extract_values('15:03:22', 'time') == ['15:03:22']
-
-    # 5) 整条流水线（Monitor + 事件）：报警级别、任务隔离、首报时间
-    cfg = {
-        'timing': {'T_s': 5, 'D_default': 120, 'stamp_every': 0},
-        'judge': {'T_pix': 12, 'R_move': 0.015, 'T_luma': 18, 'T_std': 3},
-        'notify': {'cooldown': 0}, 'source': {'type': 'usb'},
-        'tasks': [make_task('st', '指令下发时间', [0, 0, 1, 1],
-                            {KIND_STAMP: {'on': True, 'field': 'time',
-                                          'D': 30, 'samples': 2}}, cooldown=0)],
-    }
-    mon = Monitor(cfg)
-    # 判据内部走真 OCR，这里换成注入：直接替换 judge 的 _ocr
-    mon.tasks[0].judges[KIND_STAMP]._ocr = FakeOCR(
-        ['15:03:%02d' % (i % 60) for i in range(20)] + ['15:03:19'] * 30)
-    events = []
-    t = 0.0
-    for _ in range(50):
-        events.extend(mon.step(np.zeros((10, 10, 3), np.uint8), t)['events'])
-        t += 5
-    severe = [e for e in events if e['level'] == '严重']
-    ok_pipeline = (len(severe) == 1 and 120 <= severe[0]['ts'] <= 130
-                   and severe[0].get('check') == KIND_STAMP)
-
-    ok = (ok_extract and ok_live and ok_stuck and ok_jit and ok_unread
-          and ok_tol and ok_order and ok_fix and ok_keep and ok_pipeline)
-    print('%-22s 抽值=%s 值在变不误报=%s 卡死=%s 抖动不掩盖=%s '
-          '读不出不误报=%s 容错无效=%s 排序无关=%s 量程修复=%s 流水线=%s  %s'
-          % ('19 指令时间判据', '通过' if ok_extract else '失败',
-             '是' if ok_live else '否',
-             ('%.0fs' % trig) if trig else '未报',
-             '是' if ok_jit else '否', '是' if ok_unread else '否',
-             '是' if ok_tol else '否', '是' if ok_order else '否',
-             '是' if (ok_fix and ok_keep) else '否',
-             ('%.0fs' % severe[0]['ts']) if severe else '未报',
              'PASS' if ok else 'FAIL'))
     return ok
 
@@ -923,7 +768,6 @@ def main():
     all_ok &= suite_ocr()
     all_ok &= suite_slowbeat()
     all_ok &= suite_static_and_timing()
-    all_ok &= suite_stamp()
 
     print('-' * 110)
     ms = bench(FreezeJudge('bench', T_s=T_s, D=D), screen)

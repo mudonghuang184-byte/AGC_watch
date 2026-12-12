@@ -17,8 +17,11 @@ import cv2
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QImage
 
+from ..config import KIND_FREEZE
 from ..runner import Monitor
 from ..source.replay import ReplaySource
+from ..vision import pairshot
+from ..vision import roi as roi_mod
 
 
 def to_qimage(frame_bgr):
@@ -54,6 +57,9 @@ class MonitorWorker(QThread):
         self._rp_pos = 0.0            # 当前虚拟播放位置（秒）
         self._rp_dur = 0.0
         self._rp_src = None
+        # 卡死对比图要用"上一次采样帧"（整帧，1080p 约 6MB，只留一份）
+        self._prev_frame = None
+        self._prev_time = ''
 
     # ------------------------------------------------------------------
     def update_config(self, cfg):
@@ -106,8 +112,27 @@ class MonitorWorker(QThread):
                 return self._cfg, False
             return copy.deepcopy(self._cfg), True
 
-    def _snapshot(self, frame, tag, cfg):
+    def _snapshot(self, frame, tag, cfg, rect=None):
+        """存一张报警截图。
+
+        rect 给了就**只存这块框选区域**（V8，现场要求）：报警截图是给值班
+        核对用的台账，整屏里那些聊天窗口、文件夹列表不该一起入档，也不该
+        让人再去放大找"到底框的是哪一块"。所有采集模式都走这一条路
+        （视频/整屏/多区域/窗口的坐标都归一化到 0~1，裁法完全一致）。
+        """
+        img = frame
+        if rect is not None and img is not None:
+            try:
+                img = roi_mod.crop(img, rect)
+            except Exception:
+                img = frame
+        return self._save_img(img, tag, cfg)
+
+    def _save_img(self, img, tag, cfg):
+        """把一张已经处理好的图存成 jpg（对比图走这里，不再二次裁剪）。"""
         if not (cfg.get('store') or {}).get('save_snapshot', True):
+            return ''
+        if img is None or getattr(img, 'size', 0) == 0:
             return ''
         d = (cfg.get('store') or {}).get('dir') or self._events_dir
         if not os.path.isabs(d):
@@ -119,7 +144,7 @@ class MonitorWorker(QThread):
         name = time.strftime('%Y%m%d_%H%M%S') + '_' + safe + '.jpg'
         path = os.path.join(d, name)
         try:
-            ok, buf = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+            ok, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
             if ok:
                 buf.tofile(path)
                 return path
@@ -133,6 +158,29 @@ class MonitorWorker(QThread):
                                'task_id': '', 'text': text, 'shot': ''})
 
     # ------------------------------------------------------------------
+    def _task_of(self, cfg, ev):
+        tid = ev.get('task_id') or ''
+        for t in (cfg.get('tasks') or []):
+            if t.get('id') == tid:
+                return t
+        return None
+
+    def _freeze_pair(self, frame, cfg, ev, prev_frame, prev_time):
+        """卡死报警：把"上一次采样 / 本次采样"按同一块 ROI 拼成对比图。
+
+        为什么不用单张：卡死这件事的结论就是"这两次之间没变"，
+        单张静止画面证明不了任何东西；并排摆出来，值班一眼就能核对
+        （也能立刻发现是不是框错了区域、画面是不是被挡了）。
+        """
+        t = self._task_of(cfg, ev)
+        rect = (t or {}).get('rect') or ev.get('rect') or [0, 0, 1, 1]
+        cur = roi_mod.crop(frame, rect)
+        prev = roi_mod.crop(prev_frame, rect) if prev_frame is not None else None
+        return pairshot.make_pair(prev, cur,
+                                  prev_time=prev_time or '',
+                                  cur_time=ev.get('time') or '',
+                                  ratio=ev.get('ratio'))
+
     def _judge(self, monitor, frame, now, cfg):
         res = monitor.step(frame, now)
         for tid, v in res['tasks'].items():
@@ -147,9 +195,24 @@ class MonitorWorker(QThread):
             # 而且翻图时全是同一幅画面，反而把真正的异常淹掉。
             need = (ev.get('level') in ('严重', '警告') and not ev.get('repeat')
                     and ev.get('kind') != 'device')
-            ev['shot'] = (self._snapshot(frame, ev.get('task') or ev.get('task_id')
-                                         or 'event', cfg) if need else '')
+            if not need:
+                ev['shot'] = ''
+                self.event_ready.emit(ev)
+                continue
+            tag = ev.get('task') or ev.get('task_id') or 'event'
+            if ev.get('kind') == KIND_FREEZE:
+                img = self._freeze_pair(frame, cfg, ev, self._prev_frame,
+                                        self._prev_time)
+                # 对比图不按 rect 再裁一次（它本身就是两块 ROI 拼好的）
+                ev['shot'] = self._save_img(img, tag, cfg)
+            else:
+                t = self._task_of(cfg, ev)
+                ev['shot'] = self._snapshot(frame, tag, cfg,
+                                            rect=(t or {}).get('rect'))
             self.event_ready.emit(ev)
+        # 本次采样帧留到下一次判定用（卡死对比图的"上一次采样"）
+        self._prev_frame = frame.copy() if frame is not None else None
+        self._prev_time = time.strftime('%H:%M:%S')
         return res
 
     # ------------------------------------------------------------------
@@ -180,7 +243,9 @@ class MonitorWorker(QThread):
 
         cfg, _ = self._current_cfg()
         monitor = Monitor(cfg)
-        T_s = float(cfg['timing']['T_s'])
+        # V8：每条任务有自己的采样时间，循环按"最快那条"的节拍喂帧，
+        # 任务内部再按自己的 T_s 决定判不判（见 TaskRunner.update 的采样闸）。
+        T_s = monitor.tick()
 
         # 判据按虚拟时刻 t 判定，与视频真实帧号无关：进度条拖到哪，
         # 判定就从那一刻重新起算，不会把"跳过的空白"算成静默时长。
@@ -239,7 +304,7 @@ class MonitorWorker(QThread):
             cfg, rebuild = self._current_cfg()
             if rebuild:
                 monitor = Monitor(cfg)
-                T_s = float(cfg['timing']['T_s'])
+                T_s = monitor.tick()
 
             # 预览刷新率限制在 ~12fps，避免把 UI 线程的信号队列灌满
             now = time.time()
@@ -279,7 +344,9 @@ class MonitorWorker(QThread):
             return
         cfg, _ = self._current_cfg()
         monitor = Monitor(cfg)
-        T_s = float(cfg['timing']['T_s'])
+        # V8：每条任务有自己的采样时间，循环按"最快那条"的节拍喂帧，
+        # 任务内部再按自己的 T_s 决定判不判（见 TaskRunner.update 的采样闸）。
+        T_s = monitor.tick()
         last_sample = 0.0
         last_preview = 0.0
         frames = 0
@@ -291,7 +358,7 @@ class MonitorWorker(QThread):
             cfg, rebuild = self._current_cfg()
             if rebuild:
                 monitor = Monitor(cfg)
-                T_s = float(cfg['timing']['T_s'])
+                T_s = monitor.tick()
 
             frame, ts, _ = self._source.read()
             if frame is None:

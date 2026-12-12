@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""配置读写、版本迁移与校验（V3：一个区域可同时勾选多种判据）。
+"""配置读写、版本迁移与校验（V8：时间参数下放到任务、删除"指令时间"判据）。
 
 V3 相对 V2 的核心变化：
 V2 里一个区域只能"选一种监测方式"（kind 单选），但现场往往一块区域要同时看
@@ -10,6 +10,15 @@ V2 里一个区域只能"选一种监测方式"（kind 单选），但现场往�
     checks.state   状态是否变化   —— 颜色三态（投入 / 退出 / 不确定）
     checks.text    是否出现文字   —— 模板比对 + OCR 关键字（模糊匹配）
 
+V8 的两处硬变化（现场 2026-12-12 提出）：
+  1. **删掉"指令时间"(stamp) 判据**。它和"数据卡死"在结论上重复：现场真正
+     要回答的是"画面还活着 / 状态变了 / 文字出现"，而 stamp 要 OCR 抽值再跨
+     采样比对，误报与漏报都来自 OCR 不稳，收益抵不过成本。
+  2. **采样时间 T_s 与判断时长 D 从"系统设置"搬到每个任务**。原来全局
+     D_default 只是个"新任务的初值"，老任务的 D 一旦写进配置就再也不读它，
+     用户改全局 D 毫无反应（"改了又变回 121"就是这么来的）。现在每条任务
+     自带 T_s，每个判据自带 D，改哪个就是哪个。
+
 其它段保持 V2 结构：source（摄像头/桌面/回放/网络流/外部推流）、notify、store。
 
 坐标仍然只存 0~1 的比例，不存像素，保证换分辨率不失效。
@@ -18,12 +27,27 @@ V2 里一个区域只能"选一种监测方式"（kind 单选），但现场往�
 
 import io
 import json
+import math
 import os
 
 from .source import canvas as canvas_mod
 from .vision.freeze import safe_sample_period
 
-CFG_VERSION = 7
+CFG_VERSION = 8
+
+# 判定时长的硬约束（现场口径）：
+#   · 卡死必须 ≥121 秒——调度指令一分钟一条，判定窗口短于两分钟会把
+#     "一分钟才刷一次"的正常画面误判成卡死；
+#   · 任何判据的判定时长都要 ≥3 倍采样周期，保证窗口内至少采到两次，
+#     否则一次采样就决定结论，噪声直接变成报警。
+FREEZE_MIN_D = 121
+D_OVER_T_S = 3
+# 同一条异常两次提醒之间最少隔 1 分钟。10 秒重弹会让值班感觉"弹窗关不掉"。
+MIN_COOLDOWN = 60
+T_S_MIN, T_S_MAX = 2.0, 600.0
+# 新建任务的采样时间默认值。定 10 秒：卡死判据要密（10 秒看一次，121 秒窗口里
+# 能采到 12 次），压板这类保持型状态也够用，且不会把 CPU 压满。
+DEFAULT_T_S = 10.0
 
 # 任务作用域：一套任务只属于一种采集方式。
 #   video 外部视频/摄像头（USB 采集卡、回放文件）——坐标相对"视频画面"
@@ -38,52 +62,55 @@ SCOPES = (SCOPE_VIDEO, SCOPE_DESK)
 KIND_FREEZE = 'freeze'
 KIND_STATE = 'state'
 KIND_TEXT = 'text'
-KIND_STAMP = 'stamp'
-KINDS = (KIND_FREEZE, KIND_STATE, KIND_TEXT, KIND_STAMP)
-CHECK_ORDER = (KIND_FREEZE, KIND_STATE, KIND_TEXT, KIND_STAMP)
+# V8 删掉了 stamp（指令时间）。留一个常量名只为迁移时清理旧配置里的残留，
+# 它不在 KINDS 里，所以既不会被勾选、也不会进判定。
+KIND_STAMP_OLD = 'stamp'
+KINDS = (KIND_FREEZE, KIND_STATE, KIND_TEXT)
+CHECK_ORDER = (KIND_FREEZE, KIND_STATE, KIND_TEXT)
 
 KIND_NAMES = {
     KIND_FREEZE: '数据卡死',
     KIND_STATE: '状态变化',
     KIND_TEXT: '特定文字',
-    KIND_STAMP: '指令时间',
 }
 KIND_SHORT = {
     KIND_FREEZE: '卡死',
     KIND_STATE: '状态',
     KIND_TEXT: '文字',
-    KIND_STAMP: '指令',
 }
 
 
 def default_checks():
-    """各判据的默认参数；on=False 表示这个区域不勾选该项。"""
+    """各判据的默认参数；on=False 表示这个区域不勾选该项。
+
+    每个判据自带 D（判定时长，秒）：
+        freeze  D=121  画面这么久没变化 = 卡死（下限 121，见 FREEZE_MIN_D）
+        state   D=30   连续这么久的异常状态才认账（下限 3×T_s）
+        text    即时   关键字一出现就报，没有"持续多久"的概念
+    """
     return {
         # ocr_text：卡死判据同时抽取区域文字。两个用途——摆到画面下方给人看
         # （可视化），以及"文字确认变了 = 画面还活着"（大区域里只跳一个数字时，
         # 帧差变化率可能低于 R_move，靠它兜住误报）。
-        # every：抽文字的间隔，0 = 跟随采样周期 T_s。
-        KIND_FREEZE: {'on': False, 'D': 120, 'ocr_text': True, 'every': 0},
+        # every：抽文字的间隔，0 = 跟随本任务的采样周期 T_s。
+        KIND_FREEZE: {'on': False, 'D': FREEZE_MIN_D, 'ocr_text': True, 'every': 0},
         # mode: 'color' 按绿/红判投入退出；'ref' 与用户上传的正确状态图比对
-        KIND_STATE: {'on': False, 'mode': 'color', 'expect': '投入', 'debounce': 2,
+        KIND_STATE: {'on': False, 'mode': 'color', 'expect': '投入', 'D': 30,
                      'ref': '', 'ref_threshold': 0.25},
         KIND_TEXT: {'on': False, 'mode': 'template', 'template': '',
                     'keyword': '', 'threshold': 0.80, 'fuzzy': 0.82},
-        # 指令时间判据：OCR 抽出画面上的"值"，比对它有没有变。
-        #   field  time/number/text/custom —— 抽什么值
-        #   D      静默多久算"指令未下发"
-        #   samples 连续几次采到同一新值才确认"状态变了"（抗 OCR 抖动）
-        #   tolerance 归一化后允许错几个字符仍算同一个值（默认 0 = 精确比较）
-        KIND_STAMP: {'on': False, 'field': 'time', 'pattern': '', 'D': 120,
-                     'samples': 2, 'tolerance': 0, 'every': 0},
     }
 
 
 def make_task(tid, name, rect, checks=None, cooldown=300, enabled=True,
-              scope=None):
+              scope=None, T_s=None):
     t = {'id': tid, 'name': name, 'enabled': bool(enabled),
          'rect': list(rect), 'cooldown': int(cooldown),
          'checks': default_checks()}
+    # 每条任务有自己的采样时间。**必须无条件写上**：界面上"框一块就建一条任务"
+    # 走的也是这里，而建完立刻会 validate 一次再落盘——缺这个键会被判成
+    # "T_s 不是数字"，弹出"配置不合法"，新区域存不下来。
+    t['T_s'] = float(T_s if T_s is not None else DEFAULT_T_S)
     # scope 决定这条任务归哪套（视频 / 桌面）。建任务时一定要写死，
     # 不能靠"当前模式"临时推断——切过去再切回来，任务会跑到另一套里去。
     if scope:
@@ -95,31 +122,26 @@ def make_task(tid, name, rect, checks=None, cooldown=300, enabled=True,
 
 DEFAULT_TASKS = [
     make_task('t1', '时钟秒位', [0.780, 0.060, 0.190, 0.070],
-              {KIND_FREEZE: {'on': True, 'D': 120}}, scope=SCOPE_VIDEO),
+              {KIND_FREEZE: {'on': True, 'D': 121}}, scope=SCOPE_VIDEO),
     make_task('t2', 'AGC压板', [0.274, 0.140, 0.070, 0.038],
-              {KIND_STATE: {'on': True, 'expect': '投入', 'debounce': 2}},
+              {KIND_STATE: {'on': True, 'expect': '投入', 'D': 30}},
               scope=SCOPE_VIDEO),
     make_task('t3', '远方压板', [0.360, 0.140, 0.075, 0.038],
-              {KIND_STATE: {'on': True, 'expect': '投入', 'debounce': 2}},
+              {KIND_STATE: {'on': True, 'expect': '投入', 'D': 30}},
               scope=SCOPE_VIDEO),
     make_task('t4', '实时告警条', [0.000, 0.880, 1.000, 0.110],
               {KIND_TEXT: {'on': True, 'mode': 'ocr', 'keyword': '事故总'}},
-              enabled=False, scope=SCOPE_VIDEO),
-    # 调度指令下发时间列：只盯"指令时间变不变"，判卡死比盯秒位更贴近现场
-    make_task('t5', '指令下发时间', [0.600, 0.300, 0.180, 0.060],
-              {KIND_STAMP: {'on': True, 'field': 'time', 'D': 120, 'samples': 2}},
               enabled=False, scope=SCOPE_VIDEO),
 ]
 
 DEFAULT_CONFIG = {
     'version': CFG_VERSION,
     'canvas': {'w': 1920, 'h': 1080},
-    # state_every / text_every / stamp_every：这几类判据的独立检测间隔（秒），0 = 跟随 T_s。
-    # 压板是"保持型"状态（调度指令 1 分钟一次，改变后一直保持），没必要 5 秒看一次；
-    # 卡死判据必须跟 T_s 密集采样，所以不能把全局 T_s 拉大。
-    # 指令时间判据跑 OCR，同样可以单独降频。
-    'timing': {'T_s': 5, 'D_default': 120, 'fps': 10,
-               'state_every': 0, 'text_every': 0, 'stamp_every': 0},
+    # timing 段只保留"判据检测间隔"（多久看一次，不影响报警时延）。
+    # T_s 与 D 已经下放到每个任务（task['T_s'] / checks[kind]['D']），
+    # 这里的两项只是给旧工具/旧配置兜底的镜像值，不再出现在系统设置界面上。
+    'timing': {'T_s': DEFAULT_T_S, 'fps': 10,
+               'state_every': 0, 'text_every': 0},
     'judge': {'T_pix': 12, 'R_move': 0.015, 'T_luma': 18, 'T_std': 3,
               # 时域叠加帧数：状态/文字/指令时间三类判据吃"最近 N 帧按 ROI 取中位数"，
               # 压掉 h264 块噪声。0 或 1 = 关闭（只看当前帧）。卡死判据永远不吃叠加。
@@ -176,23 +198,25 @@ def _checks_from_kind(kind, params):
         return checks
     if kind == KIND_FREEZE:
         checks[KIND_FREEZE].update({'on': True,
-                                    'D': int(params.get('D', 120))})
+                                    'D': int(params.get('D', FREEZE_MIN_D))})
     elif kind == KIND_STATE:
         checks[KIND_STATE].update({'on': True,
                                    'expect': params.get('expect', '投入'),
-                                   'debounce': int(params.get('debounce', 2))})
+                                   'D': int(params.get('D', 30))})
         if params.get('colors'):
             checks[KIND_STATE]['colors'] = params['colors']
         if params.get('mode') in ('color', 'ref'):
             checks[KIND_STATE]['mode'] = params['mode']
         if params.get('ref'):
             checks[KIND_STATE]['ref'] = params['ref']
-    else:
+    elif kind == KIND_TEXT:
         checks[KIND_TEXT].update({'on': True,
                                   'mode': params.get('mode', 'template'),
                                   'template': params.get('template', ''),
                                   'keyword': params.get('keyword', ''),
                                   'threshold': float(params.get('threshold', 0.80))})
+    # 其它 kind（含已删除的 stamp）：一项都不勾，交给上级按"待配置"处理，
+    # 升级后不会凭空多出一条开始报警的判据。
     return checks
 
 
@@ -215,7 +239,8 @@ def _migrate_v1(cfg):
              'checks': _checks_from_kind(kind, params)}
         if kind == KIND_FREEZE:
             t['checks'][KIND_FREEZE]['D'] = int(
-                params.get('D', (cfg.get('timing') or {}).get('D_default', 120)))
+                params.get('D', (cfg.get('timing') or {}).get('D_default',
+                                                              FREEZE_MIN_D)))
         elif kind not in KINDS or kind == KIND_TEXT and not params.get('template'):
             # 未知类型或没有模板的文字任务：不勾任何判据、置为停用，
             # 名称留个提示，等用户自己配置
@@ -327,6 +352,9 @@ def migrate(cfg):
         _migrate_v1(cfg)
     cfg.pop('rois', None)          # V1 字段不再保留，避免两套数据打架
     cfg.pop('kind', None)
+    # V8：指令时间判据整体删除，遗留的判定间隔也别留下，免得界面又冒出来
+    (cfg.get('timing') or {}).pop('stamp_every', None)
+    base_T_s = _as_float((cfg.get('timing') or {}).get('T_s'), 10.0)
 
     for i, t in enumerate(cfg.get('tasks') or []):
         t.setdefault('id', 't%d' % (i + 1))
@@ -338,6 +366,22 @@ def migrate(cfg):
                                             t.get('params') or {})
             t.pop('kind', None)
             t.pop('params', None)
+        # V8：每任务自带采样时间。老配置没有就沿用全局 T_s（那时的口径就是全局）
+        t['T_s'] = _as_float(t.get('T_s'), base_T_s)
+        # V8：删掉 stamp 判据（含它自己那份 D/samples/tolerance）
+        (t['checks'] or {}).pop(KIND_STAMP_OLD, None)
+        # V3~V7 的状态判据用"去抖 N 个采样周期"，V8 改成"判断时长 D 秒"。
+        # 换算按本任务的采样周期来：3 个周期 @10s = 30s。
+        # 换算完就把 debounce 删掉：留着它，界面上改完 D 也看不出是哪个在起作用。
+        st = (t['checks'] or {}).get(KIND_STATE) or {}
+        if st:
+            if 'D' not in st:
+                try:
+                    deb = int(st.get('debounce') or 2)
+                except (TypeError, ValueError):
+                    deb = 2
+                st['D'] = max(D_OVER_T_S, int(round(deb * t['T_s'])))
+            st.pop('debounce', None)
         base = default_checks()
         merged = {}
         for kind in CHECK_ORDER:
@@ -357,28 +401,106 @@ def migrate(cfg):
     return cfg
 
 
+def _as_float(v, fallback):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return float(fallback)
+
+
 # ----------------------------------------------------------------------
 def normalize_timing(cfg):
-    """在参数入口自动避开采样混叠点，不让用户记"别填 60 的整数倍"。
+    """把时间参数收敛到"能用且不违反现场口径"的范围，并留痕。
 
-    60 → 59、120 → 119，偏差不到 2%。自动改动会写进 T_s_note，
-    设置页显示出来，做到"程序兜底且可追溯"。
+    这里的约定（都是硬口径，不是建议）：
+      · 采样周期 T_s 每条任务一个，2~600 秒，60 的整数倍自动挪开 1 秒
+        （避免与秒位/分钟位混叠，见 vision/freeze.safe_sample_period）；
+      · 卡死判定时长 D ≥ 121 秒：调度指令一分钟一条，窗口短于两分钟会把
+        "一分钟才刷一次"的正常画面判成卡死；
+      · 任何判据的 D ≥ 3×T_s：保证判定窗口里至少采到两次，不让单次噪声定生死；
+      · 重复提醒间隔 ≥ 60 秒：10 秒重弹会让值班觉得"弹窗关不掉"。
+
+    一律"自动修正 + 写 note"，不抛异常：现场改一个数就让整份配置加载失败，
+    比参数不合规更糟——程序会直接起不来。note 在任务弹窗里显示。
     """
     t = cfg.setdefault('timing', {})
-    try:
-        raw = float(t.get('T_s', 5))
-    except (TypeError, ValueError):
-        raw = 5.0
-    safe = safe_sample_period(raw)
-    if abs(safe - raw) > 1e-6:
-        t['T_s'] = safe
-        t['T_s_note'] = ('原采样周期 %gs 与秒位 60 秒周期混叠，已自动改为 %gs'
-                         % (raw, safe))
-    else:
-        t.pop('T_s_note', None)
-    _normalize_stamp_tolerance(cfg)
+    base_T_s = _as_float(t.get('T_s'), 10.0)
+    for task in cfg.get('tasks') or []:
+        _normalize_task_timing(task, base_T_s)
+    # 旧代码/旧工具还在读 timing.T_s：镜像成"最快那条任务的节拍"，保证
+    # 采集循环至少能以这个频率跑（判据自己再按任务 T_s 节流）。
+    task_ts = [float(x.get('T_s') or base_T_s) for x in (cfg.get('tasks') or [])]
+    if task_ts:
+        t['T_s'] = min(task_ts)
+    t.pop('T_s_note', None)
+    t.pop('D_default', None)       # 全局 D 已无意义，删掉免得又被谁读走
     _normalize_stack_frames(cfg)
+    n = cfg.setdefault('notify', {})
+    try:
+        cd = int(n.get('cooldown', MIN_COOLDOWN) or MIN_COOLDOWN)
+    except (TypeError, ValueError):
+        cd = MIN_COOLDOWN
+    if cd < MIN_COOLDOWN:
+        n['cooldown'] = MIN_COOLDOWN
+        n['cooldown_note'] = ('报警间隔 %ds 小于 1 分钟，已自动改为 %ds'
+                              % (cd, MIN_COOLDOWN))
+    else:
+        n['cooldown'] = cd
+        n.pop('cooldown_note', None)
     return cfg
+
+
+def _normalize_task_timing(task, base_T_s):
+    """单条任务的时间参数收敛（见 normalize_timing 的口径）。"""
+    ts = _as_float(task.get('T_s'), base_T_s)
+    ts = max(T_S_MIN, min(T_S_MAX, ts))
+    safe = safe_sample_period(ts)
+    if abs(safe - ts) > 1e-6:
+        task['T_s_note'] = ('原采样周期 %gs 与秒位 60 秒周期混叠，已自动改为 %gs'
+                            % (ts, safe))
+        ts = safe
+    else:
+        task.pop('T_s_note', None)
+    task['T_s'] = round(ts, 2)
+
+    need = int(math.ceil(ts * D_OVER_T_S))     # 判定窗口里至少要采到 2~3 次
+    checks = task.get('checks') or {}
+    fz = checks.get(KIND_FREEZE) or {}
+    if fz.get('on') or 'D' in fz:
+        old = int(_as_float(fz.get('D'), FREEZE_MIN_D))
+        d = max(FREEZE_MIN_D, need, old)
+        if d != old:
+            note = []
+            if d > old and FREEZE_MIN_D > old:
+                note.append('卡死判定时长不得小于 %d 秒' % FREEZE_MIN_D)
+            if d > old and need > old:
+                note.append('判定时长需 ≥3 倍采样周期（%ds）' % need)
+            fz['D_note'] = '、'.join(note) + '，已自动改为 %ds' % d
+        else:
+            fz.pop('D_note', None)
+        fz['D'] = d
+    st = checks.get(KIND_STATE) or {}
+    if st.get('on') or 'D' in st:
+        old = int(_as_float(st.get('D'), 30))
+        d = max(need, old)
+        if d != old:
+            st['D_note'] = '状态判定时长不得小于 3 倍采样周期，已自动改为 %ds' % d
+        else:
+            st.pop('D_note', None)
+        st['D'] = d
+
+    try:
+        cd = int(task.get('cooldown', MIN_COOLDOWN) or MIN_COOLDOWN)
+    except (TypeError, ValueError):
+        cd = MIN_COOLDOWN
+    if cd < MIN_COOLDOWN:
+        task['cooldown'] = MIN_COOLDOWN
+        task['cooldown_note'] = ('报警间隔 %ds 小于 1 分钟，已自动改为 %ds'
+                                 % (cd, MIN_COOLDOWN))
+    else:
+        task['cooldown'] = cd
+        task.pop('cooldown_note', None)
+    return task
 
 
 def _normalize_stack_frames(cfg):
@@ -408,30 +530,6 @@ def _normalize_stack_frames(cfg):
     return cfg
 
 
-def _normalize_stamp_tolerance(cfg):
-    """取时刻时，把"字符容错"自动清零。
-
-    原因：钟表每秒钟都在走，"15:03:22 变成 15:03:23" 只差一个字符。
-    允许错 1 位就会把这一格之差当成"没变"，
-    于是活着的画面反倒被判成"指令未下发"——实测容错=1 时活画面误报 4 次。
-    时刻的认字问题由抽值层解决（多路投票 + 量程修复），比对层精确比就够。
-
-    自动纠正而不是报错，是为了不因为用户填了一个"看起来合理"的数
-    就让整份配置加载失败。改动的痕迹写进 stamp_tol_note，界面可见。
-    """
-    for task in cfg.get('tasks') or []:
-        c = (task.get('checks') or {}).get(KIND_STAMP)
-        if not c:
-            continue
-        if c.get('field') == 'time' and int(c.get('tolerance', 0) or 0):
-            c['tolerance'] = 0
-            c['stamp_tol_note'] = ('取时刻时字符容错不适用，已自动改为 0：'
-                                   '钟表每秒钟都在走，允许错一位会把"22 变 23"当成没变')
-        else:
-            c.pop('stamp_tol_note', None)
-    return cfg
-
-
 def checks_on(task):
     """返回该任务已勾选的判据列表（按固定顺序）。"""
     checks = (task or {}).get('checks') or {}
@@ -450,25 +548,17 @@ def set_check(task, kind, on):
 
 
 def validate(cfg):
-    """返回 (ok, errors)。errors 是中文说明，可直接显示在界面上。"""
+    """返回 (ok, errors)。errors 是中文说明，可直接显示在界面上。
+
+    V8 起时间参数在任务上，所以这里逐条任务校验；不合规的值在
+    normalize_timing 里已经自动修正过，能走到这里的只有"修不了"的情况
+    （比如根本不是数字、或远超范围）。
+    """
     errors = []
     t = cfg.get('timing', {})
-    T_s = float(t.get('T_s', 5))
-    # 混叠不再是"用户填错了"：加载时已由 normalize_timing 自动避开，
-    # 这里只检查量纲是否合理，不把实现细节变成用户的配置负担。
-    if not (0 < T_s <= 600):
-        errors.append('采样周期 T_s=%s 超出 0~600 秒范围' % T_s)
-    D = float(t.get('D_default', 120))
-    if not (30 <= D <= 600):
-        errors.append('默认判定时长 D_default=%s 超出 30~600 秒范围' % D)
-    if T_s > D:
-        errors.append('采样周期 T_s=%.1fs 已超过判定时长 D=%.0fs，'
-                      '一个采样间隔就走完了整个判定过程，请缩小 T_s 或加大 D'
-                      % (T_s, D))
 
     for key, label, hi in (('state_every', '状态判据检测间隔', 300),
-                           ('text_every', '文字判据检测间隔', 600),
-                           ('stamp_every', '指令时间判据检测间隔', 600)):
+                           ('text_every', '文字判据检测间隔', 600)):
         try:
             every = float(t.get(key, 0) or 0)
         except (TypeError, ValueError):
@@ -495,6 +585,29 @@ def validate(cfg):
         if len(rect) != 4 or any(v < 0 or v > 1 for v in rect):
             errors.append('任务「%s」的 rect 必须是 4 个 0~1 的比例值' % name)
 
+        # 缺 T_s 不算错误：migrate 会给它补上默认值（这里只是"校验这一刻还没补"）。
+        # 真给成非数字才报。
+        raw_ts = task.get('T_s')
+        if raw_ts is None:
+            ts = DEFAULT_T_S
+        else:
+            try:
+                ts = float(raw_ts)
+            except (TypeError, ValueError):
+                errors.append('任务「%s」的采样时间 T_s 不是数字：%s' % (name, raw_ts))
+                ts = 0.0
+        if ts and not (T_S_MIN <= ts <= T_S_MAX):
+            errors.append('任务「%s」的采样时间 T_s=%.0fs 超出 %d~%d 秒范围'
+                          % (name, ts, T_S_MIN, T_S_MAX))
+        need = int(math.ceil(ts * D_OVER_T_S)) if ts else 0
+
+        try:
+            cd = int(task.get('cooldown', MIN_COOLDOWN) or MIN_COOLDOWN)
+        except (TypeError, ValueError):
+            cd = MIN_COOLDOWN
+        if cd < MIN_COOLDOWN:
+            errors.append('任务「%s」的报警间隔 %ds 小于 1 分钟' % (name, cd))
+
         checks = task.get('checks') or {}
         for kind, c in checks.items():
             if kind not in KINDS:
@@ -503,11 +616,21 @@ def validate(cfg):
             if not c.get('on'):
                 continue
             if kind == KIND_FREEZE:
-                d = float(c.get('D', D))
-                if not (30 <= d <= 600):
-                    errors.append('任务「%s」的判定时长 D=%s 超出 30~600 秒范围'
+                d = float(c.get('D', FREEZE_MIN_D))
+                if d < FREEZE_MIN_D:
+                    errors.append('任务「%s」的卡死判定时长 D=%.0fs 小于 %d 秒'
+                                  % (name, d, FREEZE_MIN_D))
+                if d > 3600:
+                    errors.append('任务「%s」的卡死判定时长 D=%.0fs 超出 3600 秒'
                                   % (name, d))
+                if need and d < need:
+                    errors.append('任务「%s」的判定时长 D=%.0fs 小于 3 倍采样时间（%ds）'
+                                  % (name, d, need))
             elif kind == KIND_STATE:
+                d = float(c.get('D', 30))
+                if need and d < need:
+                    errors.append('任务「%s」的状态判定时长 D=%.0fs 小于 3 倍采样时间'
+                                  '（%ds），窗口里采不满两次' % (name, d, need))
                 mode = c.get('mode', 'color')
                 if mode not in ('color', 'ref'):
                     errors.append('任务「%s」的状态判定方式 %s 不受支持' % (name, mode))
@@ -535,24 +658,6 @@ def validate(cfg):
                     pass
                 if mode == 'ocr' and not (c.get('keyword') or '').strip():
                     pass
-            elif kind == KIND_STAMP:
-                field = c.get('field', 'time')
-                if field not in ('time', 'number', 'text', 'custom'):
-                    errors.append('任务「%s」的取值方式 %s 不受支持' % (name, field))
-                d = float(c.get('D', D))
-                if not (30 <= d <= 600):
-                    errors.append('任务「%s」的判定时长 D=%s 超出 30~600 秒范围'
-                                  % (name, d))
-                samples = int(c.get('samples', 2) or 2)
-                if not (1 <= samples <= 10):
-                    errors.append('任务「%s」的对比采样次数 %s 超出 1~10 范围'
-                                  % (name, samples))
-                if field == 'custom' and not (c.get('pattern') or '').strip():
-                    errors.append('任务「%s」选了自定义正则，但没有填写正则表达式'
-                                  % name)
-                tol = int(c.get('tolerance', 0) or 0)
-                if not (0 <= tol <= 3):
-                    errors.append('任务「%s」的字符容错 %s 超出 0~3 范围' % (name, tol))
     return (len(errors) == 0), errors
 
 

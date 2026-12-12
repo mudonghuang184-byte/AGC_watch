@@ -2,12 +2,18 @@
 """单个任务的配置弹窗：分页填参数，每个判据一页。
 
 V3 起几个判据用"可勾选"呈现——勾上才参与判定。
-V10 起改成选项卡：一页一件事（基本 / 卡死 / 状态 / 文字 / 指令），
+V10 起改成选项卡：一页一件事（基本 / 卡死 / 状态 / 文字），
 没勾的判据只有一行开关，点进哪页才展开哪页的参数；
 长说明一律收进 tooltip，页面上只留一句短提示。
+
+V11（2026-12-12）：删掉"指令时间"判据；**采样时间 T_s 与判断时长 D 都搬到
+任务里**（基本页放 T_s，各判据页放自己的 D）。以前全局设置里那个"默认判定
+时长 D"只是新任务的初值，老任务写进配置后就不再读它，改了看着没反应——
+这就是现场说的"D 改不了，改完又变回 121"。
 """
 
 import copy
+import math
 import os
 
 import cv2
@@ -20,12 +26,12 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QSlider, QSpinBox, QStackedWidget, QTabWidget,
                                QVBoxLayout, QWidget)
 
-from ..config import (CHECK_ORDER, KIND_FREEZE, KIND_STATE, KIND_STAMP,
-                      KIND_TEXT, KIND_NAMES, checks_on, default_checks)
+from ..config import (CHECK_ORDER, D_OVER_T_S, FREEZE_MIN_D, KIND_FREEZE,
+                      KIND_STATE, KIND_TEXT, KIND_NAMES, MIN_COOLDOWN,
+                      checks_on, default_checks)
 from ..vision import ocr as ocr_mod
 from ..vision import refcmp
 from ..vision import roi as roi_mod
-from ..vision.stamp import FIELDS, FIELD_LABELS
 from ..vision.state import dominant_color
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -79,7 +85,7 @@ class TaskDialog(QDialog):
         root.setSpacing(8)
 
         # 一页一件事。以前四组判据参数全摊在同一页，一屏十几行、上百字说明，
-        # 改一个数要上下翻半天；现在按"基本 / 卡死 / 状态 / 文字 / 指令"分页，
+        # 改一个数要上下翻半天；现在按"基本 / 卡死 / 状态 / 文字"分页，
         # 没勾的判据只有一行开关，点进哪页才展开哪页的参数。
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
@@ -87,14 +93,12 @@ class TaskDialog(QDialog):
         self.tabs.addTab(self._group_freeze(), '数据卡死')
         self.tabs.addTab(self._group_state(), '状态变化')
         self.tabs.addTab(self._group_text(), '特定文字')
-        self.tabs.addTab(self._group_stamp(), '指令时间')
         root.addWidget(self.tabs, 1)
 
         # 判据勾选状态直接标在页签上（●=已启用），不用逐页点开确认
         self._tab_checks = [(1, self.g_freeze, '数据卡死'),
                             (2, self.g_state, '状态变化'),
-                            (3, self.g_text, '特定文字'),
-                            (4, self.g_stamp, '指令时间')]
+                            (3, self.g_text, '特定文字')]
         for _idx, box, _title in self._tab_checks:
             box.toggled.connect(self._refresh_tab_titles)
         self._refresh_tab_titles()
@@ -125,6 +129,55 @@ class TaskDialog(QDialog):
         self.resize(620, int(min(avail, max(400, h))))
 
     # ------------------------------------------------------------------
+    def _sync_limits(self, *_args):
+        """按采样时间 T_s 收窄各判据"判断时长 D"的下限。
+
+        口径和 config.normalize_timing 是同一套，只是这里提前在界面上挡住：
+          · 任何判据 D ≥ 3×T_s —— 判定窗口里至少采到两次，不让单次噪声定生死；
+          · 卡死 D ≥ 121 秒 —— 调度指令一分钟一条，窗口短于两分钟会把
+            "一分钟才刷一次"的正常画面判成卡死。
+
+        下限一抬，原来的值可能被顶上去（QSpinBox 自己会夹），这跟保存时
+        normalize_timing 的自动修正一致，用户看到的数就是最终生效的数。
+        """
+        ts = float(self.sp_task_ts.value())
+        need = int(math.ceil(ts * D_OVER_T_S))
+        f_min = max(FREEZE_MIN_D, need)
+
+        sp_d = getattr(self, 'sp_d', None)
+        if sp_d is not None:
+            sp_d.setMinimum(f_min)
+            sp_d.setToolTip(
+                '区域在这段时间内一直没变化，即判定为数据卡死。\n'
+                '不得小于 %d 秒：调度指令一分钟一条，窗口短于两分钟会把'
+                '"一分钟才刷一次"的正常画面误判成卡死。\n'
+                '当前采样时间 %.0f 秒，本页下限 %d 秒。' % (FREEZE_MIN_D, ts, f_min))
+        sp_gs = getattr(self, 'sp_gs_d', None)
+        if sp_gs is not None:
+            sp_gs.setMinimum(max(1, need))
+            sp_gs.setToolTip(
+                '异常状态要持续这么久才认账，防单帧闪烁。\n'
+                '不得小于 3 倍采样时间（当前 %d 秒），否则判定窗口里采不满两次，'
+                '一次采样就定生死。' % need)
+        self._refresh_time_note()
+
+    def _refresh_time_note(self):
+        """把"自动改过什么"摊在基本页上，别让用户改完发现数字自己变了。"""
+        lab = getattr(self, 'lbl_time_note', None)
+        if lab is None:
+            return
+        lines = []
+        ts = float(self.sp_task_ts.value())
+        if ts >= 60 and abs(ts % 60) < 1e-6:
+            lines.append('采样时间 %.0f 秒是 60 的整数倍，保存时会自动改成 %.0f 秒，'
+                         '避免与整分钟下发的调度周期共振。' % (ts, ts - 1))
+        for txt in getattr(self, '_notes', []):
+            if txt and txt not in lines:
+                lines.append(txt)
+        lab.setText('\n'.join(lines))
+        lab.setVisible(bool(lines))
+
+    # ------------------------------------------------------------------
     def _page_basic(self):
         """名称、位置、是否启用、提醒间隔——跟"监测什么"无关的那几项。"""
         w = QWidget()
@@ -139,17 +192,38 @@ class TaskDialog(QDialog):
         form.addRow('区域名称', self.ed_name)
         self.ed_size = QLabel('—')
         form.addRow('区域位置', self.ed_size)
+
+        # 采样时间：这条任务多久看一次画面。以前是全局一个 T_s，改它等于把所有
+        # 任务一起改；现场需要"卡死看密一点、压板看疏一点"，所以搬到任务上。
+        self.sp_task_ts = QSpinBox()
+        self.sp_task_ts.setRange(2, 600)
+        self.sp_task_ts.setSingleStep(1)
+        self.sp_task_ts.setSuffix(' 秒')
+        self.sp_task_ts.setToolTip(
+            '这条任务多久采样一次（判据多久看一次画面）。\n'
+            '卡死判据要密一点（5~10 秒）；压板这类保持型状态可以放到 30 秒。\n'
+            '60 的整数倍会被自动挪开 1 秒，避免与秒位/分钟位混叠。')
+        self.sp_task_ts.valueChanged.connect(self._sync_limits)
+        form.addRow('采样时间 T_s', self.sp_task_ts)
+
         self.sp_cool = QSpinBox()
-        self.sp_cool.setRange(10, 3600)
-        self.sp_cool.setSingleStep(30)
+        self.sp_cool.setRange(MIN_COOLDOWN, 3600)
+        self.sp_cool.setSingleStep(60)
         self.sp_cool.setSuffix(' 秒')
-        self.sp_cool.setToolTip('这条异常还在持续时，隔多久再弹一次窗、再记一条日志。\n'
-                                '异常出现的那一刻立刻报警，不受它影响；\n'
-                                '异常消失后再出现也会立刻报警。')
+        self.sp_cool.setToolTip('这条异常还在持续时，隔多久再提醒一次。\n'
+                                '最短 1 分钟：10 秒重弹会让值班觉得"弹窗关不掉"。\n'
+                                '异常出现的那一刻立刻报警，不受它影响。')
         form.addRow('下一次报警间隔', self.sp_cool)
         lay.addLayout(form)
 
-        lay.addWidget(_hint('默认取"全局设置 → 通知"里的值，这里可以给这个区域单独调。'))
+        self.lbl_time_note = QLabel('')
+        self.lbl_time_note.setWordWrap(True)
+        self.lbl_time_note.setStyleSheet('color:#8A5A00;')
+        self.lbl_time_note.setVisible(False)
+        lay.addWidget(self.lbl_time_note)
+
+        lay.addWidget(_hint('判断时长在各判据页里设：卡死不得小于 121 秒，'
+                            '其它判据可以更短，但都要 ≥3 倍采样时间。'))
 
         self.ck_enabled = QCheckBox('启用这个区域（取消勾选则只保留配置，不参与判定）')
         lay.addWidget(self.ck_enabled)
@@ -200,7 +274,9 @@ class TaskDialog(QDialog):
 
         form = QFormLayout()
         self.sp_d = QSpinBox()
-        self.sp_d.setRange(30, 600)
+        # 下限是"卡死 121 秒"和"3 倍采样时间"里更大的那个，由 _sync_limits 维护；
+        # 这里先给个保守初值，_load 之后会按任务真实 T_s 重算。
+        self.sp_d.setRange(FREEZE_MIN_D, 3600)
         self.sp_d.setSingleStep(10)
         self.sp_d.setSuffix(' 秒')
         self.sp_d.setToolTip('区域在这段时间内一直没变化，即判定为数据卡死')
@@ -232,6 +308,11 @@ class TaskDialog(QDialog):
 
         lay.addWidget(_hint('框"每秒都在变"的位置（时钟秒位、刷新计数）；'
                             '框几秒才变一次的数据（有功功率）要加大 D。'))
+        self.lbl_freeze_note = QLabel('')
+        self.lbl_freeze_note.setWordWrap(True)
+        self.lbl_freeze_note.setStyleSheet('color:#8A5A00;')
+        self.lbl_freeze_note.setVisible(False)
+        lay.addWidget(self.lbl_freeze_note)
         lay.addStretch(1)
         self._wire(self.g_freeze, self._freeze_widgets())
         return w
@@ -251,11 +332,14 @@ class TaskDialog(QDialog):
         self.cmb_state_mode.addItem('与"正确状态"图片比对（推荐用于非绿红目标）', 'ref')
         self.cmb_state_mode.currentIndexChanged.connect(self._on_state_mode_changed)
         form.addRow('判定方式', self.cmb_state_mode)
-        self.sp_debounce = QSpinBox()
-        self.sp_debounce.setRange(1, 10)
-        self.sp_debounce.setSuffix(' 个采样周期')
-        self.sp_debounce.setToolTip('连续这么多个采样周期一致才认账，防单帧闪烁')
-        form.addRow('去抖', self.sp_debounce)
+        self.sp_gs_d = QSpinBox()
+        # 状态判据的"持续多久才认账"。V8 起用秒而不是"N 个采样周期"：
+        # 周期一改，周期数跟着变，用户根本算不清到底等了多久。
+        self.sp_gs_d.setRange(3, 3600)
+        self.sp_gs_d.setSingleStep(5)
+        self.sp_gs_d.setSuffix(' 秒')
+        self.sp_gs_d.setToolTip('异常状态要持续这么久才认账，防单帧闪烁。')
+        form.addRow('判定时长 D', self.sp_gs_d)
         lay.addLayout(form)
 
         self.stack_state = QStackedWidget()
@@ -265,7 +349,7 @@ class TaskDialog(QDialog):
         lay.addWidget(_hint('判不准时不会沉默：界面显示"不确定"或"未配置"，'
                             '并按警告提示一次。'))
         lay.addStretch(1)
-        self._wire(self.g_state, [self.cmb_state_mode, self.sp_debounce,
+        self._wire(self.g_state, [self.cmb_state_mode, self.sp_gs_d,
                                   self.stack_state])
         return w
 
@@ -458,89 +542,6 @@ class TaskDialog(QDialog):
         lay.addWidget(self.lbl_tpl)
         lay.addWidget(_hint('在"目标文字出现"的那一刻取模板最准；换分辨率会自动缩放比对。'))
         return w
-
-    def _group_stamp(self):
-        """指令时间判据：OCR 抽出画面上的"值"，比对它有没有变。
-
-        与「数据卡死」的区别在判定依据：
-            卡死  看的是像素有没有动——画面上任何变化都会刷新计时
-            指令  看的是业务值有没有变——别的列刷新、鼠标移动都不影响结论
-        现场"调度指令一分钟一条"，指令下发时间这一列停住不动，
-        就是最直接的"指令进不来"的证据。
-        """
-        w, lay = self._page_lay()
-        self.g_stamp = self._group('指令时间', KIND_STAMP)
-        lay.addWidget(self.g_stamp)
-
-        form = QFormLayout()
-        form.setSpacing(8)
-
-        self.cmb_stamp_field = QComboBox()
-        for f in FIELDS:
-            self.cmb_stamp_field.addItem(FIELD_LABELS.get(f, f), f)
-        self.cmb_stamp_field.currentIndexChanged.connect(self._on_stamp_field_changed)
-        form.addRow('取什么值', self.cmb_stamp_field)
-
-        self.ed_stamp_pattern = QLineEdit()
-        self.ed_stamp_pattern.setPlaceholderText('自定义正则，例如 \\d{4}-\\d{2}-\\d{2}')
-        form.addRow('正则表达式', self.ed_stamp_pattern)
-
-        self.sp_stamp_d = QSpinBox()
-        self.sp_stamp_d.setRange(30, 600)
-        self.sp_stamp_d.setSingleStep(10)
-        self.sp_stamp_d.setSuffix(' 秒')
-        self.sp_stamp_d.setToolTip('这个值连续多久没有变化，就判定为指令未下发')
-        form.addRow('判定时长 D', self.sp_stamp_d)
-
-        self.sp_stamp_samples = QSpinBox()
-        self.sp_stamp_samples.setRange(1, 10)
-        self.sp_stamp_samples.setSuffix(' 次采样')
-        self.sp_stamp_samples.setToolTip('连续几次采样读到同一个新值，才确认"状态真的变了"。\n'
-                                         '调大更抗 OCR 抖动；调小更灵敏。默认 2 次。')
-        form.addRow('对比采样次数', self.sp_stamp_samples)
-
-        self.sp_stamp_tol = QSpinBox()
-        self.sp_stamp_tol.setRange(0, 3)
-        self.sp_stamp_tol.setSuffix(' 个字符')
-        self.sp_stamp_tol.setToolTip('归一化之后，允许错几个字符仍算"同一个值"。\n'
-                                     '默认 0 = 精确比较。\n'
-                                     '取"时刻"时这一项不生效（会置灰）：钟表每秒钟都在走，'
-                                     '"15:03:22 变成 15:03:23" 只差一个字符，\n'
-                                     '允许错 1 位就会把这一格之差当成没变，'
-                                     '活着的画面反倒被判成指令未下发。\n'
-                                     '认字的问题由程序在抽值时解决（多路投票 + 量程修复）。')
-        form.addRow('字符容错', self.sp_stamp_tol)
-
-        self.sp_stamp_every = QSpinBox()
-        self.sp_stamp_every.setRange(0, 600)
-        self.sp_stamp_every.setSingleStep(5)
-        self.sp_stamp_every.setSpecialValueText('跟随采样周期')
-        self.sp_stamp_every.setSuffix(' 秒')
-        self.sp_stamp_every.setToolTip('这个判据多久检查一次（OCR 单次 60~330 毫秒）。\n'
-                                       '0 = 跟随全局采样周期 T_s。')
-        form.addRow('检测间隔', self.sp_stamp_every)
-
-        lay.addLayout(form)
-        lay.addWidget(_hint('框住随调度指令变化的值（指令列表的下发时间列、或某路遥测数值）：'
-                            '值在变就正常，停住不动就报警。'))
-        lay.addStretch(1)
-
-        self._wire(self.g_stamp, [self.cmb_stamp_field, self.ed_stamp_pattern,
-                                  self.sp_stamp_d, self.sp_stamp_samples,
-                                  self.sp_stamp_tol, self.sp_stamp_every])
-        return w
-
-    def _on_stamp_field_changed(self, _idx):
-        """只有选了"自定义正则"才让正则输入框可编辑。
-
-        取"时刻"时把字符容错置灰：钟表每秒钟都在走，
-        允许错一位就会把"15:03:22 变成 15:03:23"当成没变，
-        活着的画面反倒会被误判成指令未下发。
-        """
-        field = self.cmb_stamp_field.currentData()
-        is_custom = field == 'custom'
-        self.ed_stamp_pattern.setEnabled(is_custom)
-        self.sp_stamp_tol.setEnabled(field != 'time')
 
     # ------------------------------------------------------------------
     def _wire(self, box, widgets):
@@ -813,16 +814,21 @@ class TaskDialog(QDialog):
                              % (rect[0] * 100, rect[1] * 100, rect[2] * 100, rect[3] * 100,
                                 int(rect[2] * cw), int(rect[3] * ch)))
 
+        # 采样时间先落值：它会触发 _sync_limits 把各判据 D 的下限抬到位，
+        # 之后再写 D 的值，就不会出现"填 121 被夹成 180 又自己跳回来"的错觉。
+        self.sp_task_ts.setValue(int(round(float(
+            t.get('T_s') or (self.cfg.get('timing') or {}).get('T_s') or 10))))
+
         f = t['checks'][KIND_FREEZE]
         self.g_freeze.setChecked(bool(f.get('on')))
-        self.sp_d.setValue(int(f.get('D', (self.cfg.get('timing') or {}).get('D_default', 120))))
+        self.sp_d.setValue(int(f.get('D', FREEZE_MIN_D)))
         self.ck_freeze_text.setChecked(bool(f.get('ocr_text', True)))
         self.sp_freeze_every.setValue(int(f.get('every', 0) or 0))
 
         s = t['checks'][KIND_STATE]
         self.g_state.setChecked(bool(s.get('on')))
         self.cmb_expect.setCurrentIndex(0 if s.get('expect', '投入') == '投入' else 1)
-        self.sp_debounce.setValue(int(s.get('debounce', 2)))
+        self.sp_gs_d.setValue(int(s.get('D', 30)))
         smode = self.cmb_state_mode.findData(s.get('mode', 'color'))
         self.cmb_state_mode.setCurrentIndex(max(0, smode))
         self.sl_ref.setValue(max(2, min(80, int(round(
@@ -830,6 +836,12 @@ class TaskDialog(QDialog):
         self.lbl_ref_thr.setText('%.2f' % (self.sl_ref.value() / 100.0))
         self._sync_ref_preview()
         self._on_state_mode_changed(self.cmb_state_mode.currentIndex())
+
+        # 配置里被自动修正过的痕迹（normalize_timing 写的 note）在这里摊开
+        self._notes = [x for x in (t.get('T_s_note'), t.get('cooldown_note')) if x]
+        self.lbl_freeze_note.setText(f.get('D_note') or '')
+        self.lbl_freeze_note.setVisible(bool(f.get('D_note')))
+        self._sync_limits()
 
         x = t['checks'][KIND_TEXT]
         self.g_text.setChecked(bool(x.get('on')))
@@ -842,17 +854,6 @@ class TaskDialog(QDialog):
         self.lbl_thr.setText('%.2f' % (self.sl_thr.value() / 100.0))
         self.sl_fuzzy.setValue(max(60, min(98, int(round(float(x.get('fuzzy', 0.82)) * 100)))))
         self.lbl_fuzzy.setText('%.2f' % (self.sl_fuzzy.value() / 100.0))
-
-        st = t['checks'][KIND_STAMP]
-        self.g_stamp.setChecked(bool(st.get('on')))
-        sidx = self.cmb_stamp_field.findData(st.get('field', 'time'))
-        self.cmb_stamp_field.setCurrentIndex(max(0, sidx))
-        self.ed_stamp_pattern.setText(st.get('pattern', ''))
-        self.sp_stamp_d.setValue(int(st.get('D', (self.cfg.get('timing') or {}).get('D_default', 120))))
-        self.sp_stamp_samples.setValue(int(st.get('samples', 2)))
-        self.sp_stamp_tol.setValue(int(st.get('tolerance', 0) or 0))
-        self.sp_stamp_every.setValue(int(st.get('every', 0) or 0))
-        self._on_stamp_field_changed(self.cmb_stamp_field.currentIndex())
 
         st = ocr_mod.status()
         if st['available']:
@@ -881,6 +882,9 @@ class TaskDialog(QDialog):
         t['name'] = name or t.get('name') or t.get('id') or '区域'
         t['enabled'] = self.ck_enabled.isChecked()
         t['cooldown'] = self.sp_cool.value()
+        # 采样时间属于任务：这里写进去，config.normalize_timing 保存时再按
+        # "2~600 秒 / 60 的整数倍挪开 1 秒"收敛一次。
+        t['T_s'] = float(self.sp_task_ts.value())
         c = t.setdefault('checks', default_checks())
 
         c[KIND_FREEZE].update({'on': self.g_freeze.isChecked(),
@@ -890,7 +894,7 @@ class TaskDialog(QDialog):
         c[KIND_STATE].update({'on': self.g_state.isChecked(),
                               'mode': self.cmb_state_mode.currentData() or 'color',
                               'expect': self.cmb_expect.currentText(),
-                              'debounce': int(self.sp_debounce.value()),
+                              'D': int(self.sp_gs_d.value()),
                               'ref': self.ed_ref.text().strip(),
                               'ref_threshold': round(self.sl_ref.value() / 100.0, 2)})
         c[KIND_TEXT].update({'on': self.g_text.isChecked(),
@@ -899,20 +903,20 @@ class TaskDialog(QDialog):
                              'keyword': self.ed_keyword.text().strip(),
                              'threshold': round(self.sl_thr.value() / 100.0, 2),
                              'fuzzy': round(self.sl_fuzzy.value() / 100.0, 2)})
-        c[KIND_STAMP].update({'on': self.g_stamp.isChecked(),
-                               'field': self.cmb_stamp_field.currentData(),
-                               'pattern': self.ed_stamp_pattern.text().strip(),
-                               'D': int(self.sp_stamp_d.value()),
-                               'samples': int(self.sp_stamp_samples.value()),
-                               'tolerance': int(self.sp_stamp_tol.value()),
-                               'every': int(self.sp_stamp_every.value())})
+        # 旧的 debounce / D_note 留着会让 normalize_timing 误以为"用户手动改过"，
+        # 也会让下一次迁移又按旧口径换算一遍，直接清掉。
+        for kind in CHECK_ORDER:
+            (c.get(kind) or {}).pop('debounce', None)
+            (c.get(kind) or {}).pop('D_note', None)
+        t.pop('T_s_note', None)
+        t.pop('cooldown_note', None)
         return t
 
     def _check(self):
         t = self._collect()
         kinds = checks_on(t)
         if not kinds:
-            self.lbl_warn.setText('还没有勾选任何监测项（卡死 / 状态 / 文字 / 指令），'
+            self.lbl_warn.setText('还没有勾选任何监测项（卡死 / 状态 / 文字），'
                                   '这块区域不会参与判定。')
             self.lbl_warn.setVisible(True)
             self.tabs.setCurrentIndex(0)     # 回到"基本"页，一眼看到汇总

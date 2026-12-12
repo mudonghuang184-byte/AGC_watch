@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                                QToolButton, QVBoxLayout, QWidget)
 
 from ..alarm.notify import Notifier
-from ..config import (CHECK_ORDER, KIND_FREEZE, KIND_NAMES, KIND_STAMP,
+from ..config import (CHECK_ORDER, FREEZE_MIN_D, KIND_FREEZE, KIND_NAMES,
                       KIND_STATE, KIND_TEXT, SCOPE_DESK, SCOPE_VIDEO,
                       active_tasks, checks_on, current_scope, default_checks,
                       load_config,
@@ -1141,10 +1141,6 @@ class MainWindow(QMainWindow):
             # 文字判据没有关键字/模板时勾上也判不了，直接拉弹窗让用户填
             if kind == KIND_TEXT and not (c.get('template') or c.get('keyword', '').strip()):
                 need_cfg = True
-            # 指令时间判据选了自定义正则却没填，同样判不了
-            if kind == KIND_STAMP and c.get('field') == 'custom' \
-                    and not (c.get('pattern') or '').strip():
-                need_cfg = True
             if not t.get('enabled', True):
                 t['enabled'] = True
                 self.rows[tid].set_enabled(True)
@@ -1287,9 +1283,10 @@ class MainWindow(QMainWindow):
         task = make_task(tid, '区域 %d' % (len(active_tasks(self.cfg)) + 1), rect,
                          cooldown=int((self.cfg.get('notify') or {}).get('cooldown', 300)),
                          scope=current_scope(self.cfg))
-        # 新区域先默认勾"卡死"（最常见的诉求），弹窗里再按需加减
-        task['checks'][KIND_FREEZE].update(
-            {'on': True, 'D': int(self.cfg['timing']['D_default'])})
+        # 新区域先默认勾"卡死"（最常见的诉求），弹窗里再按需加减。
+        # D 用 FREEZE_MIN_D 而不是"全局默认值"：V8 起判定时长在任务上，
+        # 全局那份已经删了；121 秒是现场口径的硬下限。
+        task['checks'][KIND_FREEZE].update({'on': True, 'D': FREEZE_MIN_D})
         self.cfg['tasks'].append(task)
         self.refresh_tasks()
         self.select_task(tid)
@@ -1423,7 +1420,7 @@ class MainWindow(QMainWindow):
         regs = screen_regions(self.cfg)
         exist = dict((t.get('region'), t) for t in self.cfg['tasks']
                      if t.get('region'))
-        d_def = int((self.cfg.get('timing') or {}).get('D_default', 120))
+        d_def = FREEZE_MIN_D
         cooldown = int((self.cfg.get('notify') or {}).get('cooldown', 300))
         for i, r in enumerate(regs):
             t = exist.get(r['id'])
@@ -1896,8 +1893,7 @@ class MainWindow(QMainWindow):
         c = (t or {}).get('checks') or {}
         parts = []
         if (c.get(KIND_FREEZE) or {}).get('on'):
-            parts.append('卡死 D=%ds' % int((c.get(KIND_FREEZE) or {}).get(
-                'D', self.cfg['timing']['D_default'])))
+            parts.append('卡死 D=%ds' % int((c.get(KIND_FREEZE) or {}).get('D', 121)))
         if (c.get(KIND_STATE) or {}).get('on'):
             s = c.get(KIND_STATE) or {}
             if s.get('mode') == 'ref':
@@ -1907,7 +1903,8 @@ class MainWindow(QMainWindow):
                              % (float(s.get('ref_threshold', 0.25)),
                                 ('，%s' % name) if name else '，待上传图'))
             else:
-                parts.append('状态 期望%s（按颜色）' % (s.get('expect', '投入')))
+                parts.append('状态 期望%s（按颜色，D=%ds）'
+                             % (s.get('expect', '投入'), int(s.get('D', 30))))
         if (c.get(KIND_TEXT) or {}).get('on'):
             x = c.get(KIND_TEXT) or {}
             if x.get('mode', 'template') == 'ocr':
@@ -1917,12 +1914,6 @@ class MainWindow(QMainWindow):
                 parts.append('文字「%s」OCR' % (kw or '待填关键字'))
             else:
                 parts.append('文字 模板比对' if x.get('template') else '文字 待取模板')
-        if (c.get(KIND_STAMP) or {}).get('on'):
-            from ..vision.stamp import FIELD_LABELS
-            m = c.get(KIND_STAMP) or {}
-            parts.append('指令 %s D=%ds 对比%d次'
-                         % (FIELD_LABELS.get(m.get('field', 'time'), '时刻'),
-                            int(m.get('D', 120)), int(m.get('samples', 2))))
         if not parts:
             return '未勾选判据（这块不参与判定）'
         # 不再加"监测项："前缀：这枚标签就排在任务名后面，分组框标题也写着
@@ -1976,14 +1967,8 @@ class MainWindow(QMainWindow):
 
         pct = 0
         if primary == KIND_FREEZE:
-            D = float((checks_on(t) and t['checks'][KIND_FREEZE].get('D'))
-                      or self.cfg['timing']['D_default'])
-            pct = int(min(100, pv.get('silence', 0) / max(1.0, D) * 100))
-        elif primary == KIND_STAMP:
-            # 指令时间判据的进度条同样按"静默时长 / D"走，
-            # 直观显示"离判定指令未下发还有多远"。
-            D = float(t['checks'][KIND_STAMP].get('D')
-                      or self.cfg['timing']['D_default'])
+            # D 在任务上（V8 起），不再读全局 D_default——那个值已经删了。
+            D = float((t.get('checks') or {}).get(KIND_FREEZE, {}).get('D') or 121)
             pct = int(min(100, pv.get('silence', 0) / max(1.0, D) * 100))
         else:
             pct = int(min(100, pv.get('ratio', 0) * 100))
@@ -2080,15 +2065,15 @@ class MainWindow(QMainWindow):
         return '%d 小时 %d 分' % (sec // 3600, (sec % 3600) // 60)
 
     def _selected_evidence(self):
-        """选中任务可用的"文字证据"：优先卡死抽的那份，再退回文字/指令判据。"""
+        """选中任务可用的"文字证据"：优先卡死抽的那份，再退回文字判据。"""
         v = self._verdicts.get(self.selected) or {}
         checks = v.get('checks') or {}
-        for kind in (KIND_FREEZE, KIND_TEXT, KIND_STAMP):
+        for kind in (KIND_FREEZE, KIND_TEXT):
             c = checks.get(kind) or {}
             ev = c.get('evidence') or {}
             if ev.get('lines') or ev.get('text'):
                 return ev, kind, c
-        for kind in (KIND_STAMP, KIND_TEXT):
+        for kind in (KIND_TEXT,):
             c = checks.get(kind) or {}
             txt = c.get('text') or c.get('value') or ''
             if txt.strip():
@@ -2169,10 +2154,14 @@ class MainWindow(QMainWindow):
             self._set_tray_icon('#2E9E5B' if (self.worker is not None
                                               and self.worker.isRunning()) else '#8A8F98')
             self._banner('【恢复】%s：%s' % (ev.get('task', ''), ev.get('text', '')), warn=True)
-            # 恢复后清掉"已确认"标记：同一任务下次再异常要重新弹窗
+            # 恢复后清掉"已确认"标记：同一任务下次再异常要重新弹窗。
+            # 确认键是 (来源, 任务名, 正文)，不含判据 kind（日志里没有它），
+            # 所以这里按任务名清——同一任务上两种判据同时报警的情况很少，
+            # 而"恢复后还弹不回来"的代价比"多弹一次"大得多。
             tid = ev.get('task_id')
+            tname = str(ev.get('task') or '')
             self._acked = set(k for k in self._acked
-                              if k[0] != tid or k[1] != ev.get('kind'))
+                              if not (k[0] == 'log' and k[1] == tname))
             # 但已经报过的告警即使恢复了也不能自动算"已确认"——异常本身
             # 值班还没看过，只是它自己结束了。列表里标成"已恢复"，等人确认。
             for item in self._pending.values():
@@ -2380,12 +2369,14 @@ class MainWindow(QMainWindow):
             base = str(ev.get('text') or '').split('（异常仍在持续）')[0].strip()
             if not base or base in acked:
                 continue
-            key = ('log', ev.get('task', ''), base)
+            # 键必须和实时告警用的是同一个（见 _ack_key）：否则同一条异常会
+            # 在清单里出现两份，确认掉一份另一份还在。
+            item = dict(ev)
+            item['text'] = base
+            key = self._ack_key(item)
             if key in self._pending:
                 self._pending[key]['n'] += 1
             else:
-                item = dict(ev)
-                item['text'] = base
                 self._pending[key] = {'ev': item, 'n': 1, 'state': '待确认'}
         if len(self._pending) > 20:          # 一天下来别让列表无限长
             for k in list(self._pending)[20:]:
@@ -2427,8 +2418,7 @@ class MainWindow(QMainWindow):
         values = [ev.get('time', ''), level, task_text, ev.get('text', ''), '—']
         key = ev.get('_key')
         if key is None and level == '严重':
-            base = str(ev.get('text') or '').replace('（异常仍在持续）', '').strip()
-            key = ('log', ev.get('task', ''), base)
+            key = self._ack_key(ev)
         for col, text in enumerate(values):
             item = QTableWidgetItem(str(text))
             item.setForeground(QColor(fg))
@@ -2495,7 +2485,20 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _ack_key(ev):
-        return (ev.get('task_id') or ev.get('task'), ev.get('kind'), ev.get('level'))
+        """确认用的键。**必须和"从日志还原"时算出来的键一模一样。**
+
+        日志里只存 time / level / task / text 四样（见 store.py），没有 task_id，
+        也没有判据 kind。所以键只能用"任务名 + 告警正文"来算。
+        早前这里是 (task_id, kind, level)，而启动时还原用的是
+        ('log', task, text)，两者永远对不上：同一条异常在未确认清单里出现两次，
+        确认掉一条另一条还在——表现就是"点了确认还是显示未确认、弹窗反复回来"，
+        现场描述的"弹窗关不掉"有一半是这么来的。
+
+        「（异常仍在持续）」后缀要剥掉：同一件事重复提醒时正文会带这个后缀，
+        不剥的话每提醒一次就多一个"未确认"。
+        """
+        base = str(ev.get('text') or '').split('（异常仍在持续）')[0].strip()
+        return ('log', str(ev.get('task') or ''), base)
 
     def _on_alarm_acked(self, ev):
         """值班点了「确认并关闭」：记一条日志留痕，并标记该条异常已阅。"""

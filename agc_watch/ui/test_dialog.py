@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                                QPushButton, QSplitter, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
-from ..config import KIND_FREEZE, KIND_STAMP, KIND_STATE, KIND_TEXT, make_task
+from ..config import KIND_FREEZE, KIND_STATE, KIND_TEXT, make_task
 from ..runner import Monitor
 from ..vision import ocr as ocr_mod
 from ..vision import refcmp
@@ -53,10 +53,6 @@ RECT_COUNT = (470, 96, 350, 100)
 RECT_AGC = (870, 96, 170, 110)
 RECT_REMOTE = (1056, 96, 170, 110)
 RECT_ALARM = (48, 600, 1184, 90)
-# 调度指令下发时间：指令时间判据的靶子。
-# 它和时钟一样每秒变，但含义不同——时钟是"界面在动"，它是"业务指令在发"，
-# 后者才是现场真正关心的"指令进没进来"。
-RECT_STAMP = (48, 226, 382, 96)
 
 _STATE_BG = {False: '#D24B4A', None: '#C99A2E', True: '#2E9E5B'}
 
@@ -93,7 +89,7 @@ def bgr_to_qimage(bgr):
 class JudgeWorker(QThread):
     """测试台的判据工作线程——把最耗时的 monitor.step() 挪出 UI 线程。
 
-    为什么必须挪走：测试台默认采样 2 秒，但一旦勾了文字 / 指令时间判据，
+    为什么必须挪走：测试台默认采样 2 秒，但一旦勾了文字判据，
     单帧 OCR 实测可达 0.5~6.4 秒。旧版在 QTimer 回调里同步跑判据，
     这段时间 Qt 主线程完全被占住：画面不刷新、按钮点不动、窗口拖不动，
     看着就像"软件卡死、画面卡住"——其实是判据在算，不是采集降了分辨率。
@@ -187,7 +183,7 @@ class OcrProbeDialog(QDialog):
     """
 
     def __init__(self, crop, text, matches, keyword, fuzzy, status, where,
-                 mode='ocr', parent=None, report=None, stamp_info=''):
+                 mode='ocr', parent=None, report=None):
         super(OcrProbeDialog, self).__init__(parent)
         self.setWindowTitle('文字识别自检 · %s' % where)
         self.setStyleSheet(QSS)
@@ -226,19 +222,6 @@ class OcrProbeDialog(QDialog):
         body.setStyleSheet('background:#F7F8FA;border:1px solid #E6E8EC;'
                            'border-radius:6px;padding:8px;color:#1F2430;')
         lay.addWidget(body)
-
-        # 指令时间判据：把"抽到的值"摊开。判据不工作时，
-        # 绝大多数情况是这一栏没抽到值（区域没框到时间、字太小、画面太糊）。
-        if stamp_info:
-            head_s = QLabel('抽出的业务值')
-            head_s.setStyleSheet('font-weight:600;color:#1F2430;')
-            lay.addWidget(head_s)
-            body_s = QLabel(stamp_info)
-            body_s.setWordWrap(True)
-            body_s.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            body_s.setStyleSheet('background:#F7F8FA;border:1px solid #E6E8EC;'
-                                 'border-radius:6px;padding:8px;color:#1F2430;')
-            lay.addWidget(body_s)
 
         # 多路增强：哪一路认出了什么，一眼看到"换个预处理就认得出来"
         rows = list(rep.get('variants') or [])
@@ -405,20 +388,6 @@ class DemoPattern(object):
         p.drawText(QRectF(482, 124, 330, 60), Qt.AlignLeft | Qt.AlignVCenter,
                    '#%06d' % cnt)
 
-        # 调度指令下发时间：每秒前进，是"指令时间判据"的靶子。
-        # 现场真正关心的不是"界面动没动"，而是"指令还有没有下发"——
-        # 这一列停住不动，就是指令进不来的直接证据。
-        self._panel(p, RECT_STAMP)
-        p.setPen(QColor('#7F93AF'))
-        p.setFont(QFont(fam, 9))
-        p.drawText(QRectF(RECT_STAMP[0] + 14, RECT_STAMP[1] + 4, 300, 20),
-                   Qt.AlignLeft | Qt.AlignVCenter, '调度指令下发时间')
-        p.setPen(QColor('#FFC46B'))
-        p.setFont(QFont('Consolas', 26, QFont.Bold))
-        p.drawText(QRectF(RECT_STAMP[0] + 14, RECT_STAMP[1] + 28,
-                           RECT_STAMP[2] - 28, 56),
-                   Qt.AlignLeft | Qt.AlignVCenter, time.strftime('%H:%M:%S'))
-
         # 两个压板：绿=投入，红=退出。远方压板可单独造三种状态故障：
         # 闭合开关断开（红）、认不出状态（灰）、未上传参考图（画面正常，配置里抽掉图）。
         for idx, (rect, label) in enumerate(((RECT_AGC, 'AGC压板'),
@@ -483,7 +452,7 @@ def demo_tasks(ref_path=''):
     它就会报"状态已偏离正确状态图"，这样两条路径都能当场验证。
     """
     d = int(time.time() * 1000) % 100000          # 让每次重建的 id 都不同
-    remote = {'on': True, 'debounce': 1}
+    remote = {'on': True, 'D': 2}
     if ref_path:
         remote.update({'mode': 'ref', 'ref': ref_path, 'ref_threshold': 0.25})
     else:
@@ -492,18 +461,13 @@ def demo_tasks(ref_path=''):
         make_task('d%d-1' % d, '时钟秒位', _norm(RECT_CLOCK),
                   {KIND_FREEZE: {'on': True, 'D': 10}}, cooldown=0),
         make_task('d%d-2' % d, 'AGC压板', _norm(RECT_AGC),
-                  {KIND_STATE: {'on': True, 'expect': '投入', 'debounce': 1}},
+                  {KIND_STATE: {'on': True, 'expect': '投入', 'D': 2}},
                   cooldown=0),
         make_task('d%d-3' % d, '远方压板', _norm(RECT_REMOTE),
                   {KIND_STATE: remote}, cooldown=0),
         make_task('d%d-4' % d, '告警条', _norm(RECT_ALARM),
                   {KIND_TEXT: {'on': True, 'mode': 'ocr', 'keyword': '事故总',
                                'fuzzy': 0.75}}, cooldown=0),
-        # 指令时间判据：D 压到 10 秒，与时钟判据同一量级，便于当场看到报警。
-        # samples=2 是默认的"连续两次读到同一新值才确认变化"，抗 OCR 抖动。
-        make_task('d%d-5' % d, '指令下发时间', _norm(RECT_STAMP),
-                  {KIND_STAMP: {'on': True, 'field': 'time', 'D': 10,
-                                'samples': 2}}, cooldown=0),
     ]
 
 
@@ -788,7 +752,6 @@ class TestDialog(QDialog):
         # 每帧都跑只会让测试台自己卡住（实测 1837ms/帧）。
         timing['state_every'] = 0
         timing['text_every'] = 0
-        timing.setdefault('D_default', 120)
         base.setdefault('judge', {'T_pix': 12, 'R_move': 0.015,
                                   'T_luma': 18, 'T_std': 3})
         base.setdefault('notify', {})['cooldown'] = 0   # 测试里不要压掉重复报警
@@ -822,6 +785,10 @@ class TestDialog(QDialog):
                         c['expect'] = '投入'
                         c.pop('ref', None)
             base['tasks'] = tasks
+        # V8 起采样时间在任务上，改 timing.T_s 已经不管用了：这里逐条压到 2 秒，
+        # 测试台才能"点一下就出结果"。只改会话副本，主配置不动。
+        for tk in (base.get('tasks') or []):
+            tk['T_s'] = 2.0
         return base
 
     def _start(self):
@@ -1171,26 +1138,9 @@ class TestDialog(QDialog):
             hit, score, seg = ocr_mod.match(text, kw, fuzzy)
             matches.append((kw, hit, score, seg))
 
-        # 指令时间判据：把"抽到的值"一并摊开。
-        # 判据不工作绝大多数是这一栏没抽到值，一眼能看出是没框到字还是字太糊。
-        stamp_info = ''
-        scfg = (task.checks.get(KIND_STAMP) or {})
-        if scfg.get('on'):
-            from ..vision.stamp import FIELD_LABELS, extract_values
-            field = scfg.get('field', 'time')
-            vals = extract_values(text, field, scfg.get('pattern', ''))
-            if vals:
-                stamp_info = ('取值方式：%s\n抽到的值：%s\n判据用的是最后一个：%s'
-                              % (FIELD_LABELS.get(field, field),
-                                 '、'.join(vals[:8]), vals[-1]))
-            else:
-                stamp_info = ('取值方式：%s\n没抽到值——区域可能没框到该看的地方，'
-                              '或字太小、画面太糊。' % FIELD_LABELS.get(field, field))
-
         dlg = OcrProbeDialog(crop, text, matches, keyword, fuzzy, status,
                              task.name or str(task.id),
-                             cfg.get('mode', 'ocr'), self, report=report,
-                             stamp_info=stamp_info)
+                             cfg.get('mode', 'ocr'), self, report=report)
         dlg.exec()
 
     # ==================================================================
