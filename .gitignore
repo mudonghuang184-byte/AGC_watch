@@ -19,6 +19,7 @@ shots/
 
 # ---- 测试素材与大文件 ----
 tests_data/
+templates/base_*.png
 _backup_ui_*/
 _backup_ocr_*.py
 _tmp_*.py

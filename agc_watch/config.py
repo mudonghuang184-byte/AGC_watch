@@ -33,7 +33,7 @@ import os
 from .source import canvas as canvas_mod
 from .vision.freeze import safe_sample_period
 
-CFG_VERSION = 8
+CFG_VERSION = 9
 
 # 判定时长的硬约束（现场口径）：
 #   · 卡死必须 ≥121 秒——调度指令一分钟一条，判定窗口短于两分钟会把
@@ -94,9 +94,17 @@ def default_checks():
         # 帧差变化率可能低于 R_move，靠它兜住误报）。
         # every：抽文字的间隔，0 = 跟随本任务的采样周期 T_s。
         KIND_FREEZE: {'on': False, 'D': FREEZE_MIN_D, 'ocr_text': True, 'every': 0},
-        # mode: 'color' 按绿/红判投入退出；'ref' 与用户上传的正确状态图比对
-        KIND_STATE: {'on': False, 'mode': 'color', 'expect': '投入', 'D': 30,
-                     'ref': '', 'ref_threshold': 0.25},
+        # mode: 'appear' 按外观基线判"变没变"（不挑颜色，V9 推荐）；
+        #       'color' 按绿/红判投入退出（V4.6 起的兼容模式）；
+        #       'ref' 与用户上传的正确状态图比对。
+        # base：外观基线指纹（vision/appearance.py 生成）；base_img 是学习时
+        #       存下的那张图，只用于人工核对，判定用 base。
+        # hint_keyword：状态文字佐证（如"退出"/"闭锁"）。非空时与外观一起表决，
+        #       两路任一变了都算状态变化 —— 颜色可能变灰/灭灯，文字一定会变。
+        KIND_STATE: {'on': False, 'mode': 'appear', 'expect': '投入', 'D': 30,
+                     'ref': '', 'ref_threshold': 0.25,
+                     'base': None, 'base_img': '', 'appear_threshold': 0.35,
+                     'hint_keyword': ''},
         KIND_TEXT: {'on': False, 'mode': 'template', 'template': '',
                     'keyword': '', 'threshold': 0.80, 'fuzzy': 0.82},
     }
@@ -632,11 +640,28 @@ def validate(cfg):
                     errors.append('任务「%s」的状态判定时长 D=%.0fs 小于 3 倍采样时间'
                                   '（%ds），窗口里采不满两次' % (name, d, need))
                 mode = c.get('mode', 'color')
-                if mode not in ('color', 'ref'):
+                if mode not in ('color', 'ref', 'appear'):
                     errors.append('任务「%s」的状态判定方式 %s 不受支持' % (name, mode))
                 if mode == 'color':
                     if c.get('expect') not in ('投入', '退出'):
                         errors.append('任务「%s」的期望状态必须为 投入 或 退出' % name)
+                elif mode == 'appear':
+                    # 没学基线不算配置错误：刚勾上还没点"取当前画面为正常"，
+                    # 运行时按"未配置"走 fail-safe 提示，界面一眼能看出缺什么。
+                    thr = c.get('appear_threshold', 0.35)
+                    try:
+                        thr = float(thr)
+                    except (TypeError, ValueError):
+                        errors.append('任务「%s」的外观变化阈值不是数字：%s'
+                                      % (name, thr))
+                    else:
+                        if not (0.05 <= thr <= 0.90):
+                            errors.append('任务「%s」的外观变化阈值 %.2f 超出 0.05~0.90 范围'
+                                          % (name, thr))
+                    base = c.get('base')
+                    if base is not None and not isinstance(base, dict):
+                        errors.append('任务「%s」的外观基线数据损坏，请重新学习'
+                                      % name)
                 else:
                     thr = c.get('ref_threshold', 0.25)
                     try:

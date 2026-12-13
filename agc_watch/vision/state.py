@@ -5,21 +5,30 @@
 帧差判据完全抓不到这类故障。反过来，冻结判据失效时压板可能仍显示正常。
 两类判据覆盖的盲区不同，必须并存（技术方案 5.5）。
 
-两种判定方式（V4.6 起）
+三种判定方式
 
-  A. 颜色判别（默认）
+  A. 外观基线（V9 起推荐）
+     压板退出**不一定是绿变红**：有的变灰、变黄、变蓝，有的灯直接灭，换主题
+     连投入色都变。按颜色枚举必然漏。这里不枚举颜色，改成"学一次正常外观，
+     之后只看变没变"（算法见 vision/appearance.py）。
+     同时**可以把"状态文字"一起纳入表决**：颜色可能会变、也可能因为屏暗而看不准，
+     但状态文字（未闭锁 / 闭锁、投入 / 退出）一定会跟着变。两个通道互相佐证：
+         外观变 + 文字变 -> 双证据，直接报（最可信）
+         外观变、文字没变/读不出 -> 也报，说明写清"仅外观变化"，提示核对
+         外观没变、文字变了 -> 也报（文字是最直接的状态证据）
+         两个都没变 -> 正常
+     这就是"不能把颜色和状态隔离开判"的落地：它们不再是两条各报各的判据。
+
+  B. 颜色判别（V4.6 起，保留兼容）
      现场画面里压板状态是"绿色圆点/色块 = 投入，红色 = 退出"，颜色是最稳的特征——
      对拍屏摩尔纹不敏感、单帧即可判定、无需训练。相较之下模板比对怕反光，OCR 怕模糊。
      用通道优势判色（G 明显高于 R、B 判绿；R 明显高于 G、B 判红），比"到参考色的
      欧氏距离"更抗自动曝光和明暗变化。
 
-  B. 参考图比对（用户上传"正确状态"截图）
-     颜色判别预设了"绿=投入、红=退出"，但现场还有灰底白字的远方/就地、蓝灰高亮按钮、
-     只有亮度变化的指示灯，甚至换主题色就变。让用户交一张"正常时长这样"的截图，
-     比让他猜哪个颜色代表投入直观得多，也不用我们枚举所有配色。
+  C. 参考图比对（用户上传"正确状态"截图）
      算法见 vision/refcmp.py（色度残差 + 绿红占比 + 结构相关，含 ±3px 对齐容差）。
-     此时输出"一致 / 偏离"而不是"投入 / 退出"——用户上传的就是期望态，
-     报"与正确状态图不一致"最贴合他的心智。
+     与 A 的差别：C 比的是整块 ROI 的像素，画面任何角落变了都会拉高差异，
+     改分辨率/改窗口要重新上传；A 只盯一个显著目标，对背景与无关文字不敏感。
 
 共同点：三态而非二态。判不准时输出"不确定"/"未配置"，由上层按 fail-safe 推送
 提示而不是沉默——监测系统失效比误报更危险。去抖：连续 N 个采样周期一致才认账。
@@ -29,6 +38,7 @@ import os
 
 import numpy as np
 
+from . import appearance
 from . import refcmp
 from . import blob
 
@@ -44,6 +54,7 @@ ST_ABSENT = '未配置'        # 选了参考图比对，但参考图不存在/�
 
 MODE_COLOR = 'color'
 MODE_REF = 'ref'
+MODE_APPEAR = 'appear'
 
 # 判色阈值与测量函数都搬到 vision/color.py 了（refcmp 也要用，放在这里会互相 import）。
 # 这里保留同名导出，历史调用方（task_dialog 等）无需改动。
@@ -57,7 +68,8 @@ class StateJudge(object):
     def __init__(self, name='state', expect='投入', debounce=2,
                  min_ratio=0.02, ratio_gap=1.5, colors=None, warmup_samples=1,
                  mode=MODE_COLOR, ref='', ref_threshold=0.25, alarm_unknown=True,
-                 use_blob=True):
+                 use_blob=True, base=None, appear_threshold=0.35,
+                 hint_keyword='', hint_fuzzy=0.82, hint_fn=None):
         self.name = name
         self.expect = expect if expect in (ST_IN, ST_OUT) else ST_IN
         self.debounce = max(1, int(debounce))
@@ -69,13 +81,29 @@ class StateJudge(object):
         # 直接数整块 ROI 的绿红像素会被旁边告警条的红字带偏。
         self.use_blob = bool(use_blob)
 
+        # ---- 外观基线（MODE_APPEAR）----
+        # base 是"正常时这块长什么样"的指纹（vision/appearance.py 生成）。
+        # 空 = 还没学，按"未配置"走 fail-safe 提示，而不是假装正常。
+        self.base = dict(base) if isinstance(base, dict) and base else None
+        self.appear_threshold = float(appear_threshold)
+        # 状态文字佐证：不是独立判据，而是外观通道之外的第二个证据。
+        # 命中 hint_keyword 视为"文字说状态变了"（例如退出/闭锁）。
+        self.hint_keyword = (hint_keyword or '').strip()
+        self.hint_fuzzy = float(hint_fuzzy)
+        self._hint = hint_fn            # 测试用注入点，生产走 TextJudge
+        self._hint_judge = None
+        self._hint_cache = None         # (text, hit) 供界面显示
+        self.hint_hit = None            # True 命中 / False 未命中 / None 未核对
+        self.hint_text = ''
+        self.appear = None              # 最近一次 diff() 结果
+
         # 判不出状态时要不要报警（V4.9）。默认要。
         # 现场教训：压板退出伴随位置信号丢失时，画面既没有绿也没有红，判据只能给
         # "不确定"。若把这种情况当静默处理，正好漏掉最需要人来看的那一刻——
         # 监测系统失效比误报危险得多，所以默认 fail-safe 报警。
         self.alarm_unknown = bool(alarm_unknown)
 
-        self.mode = mode if mode in (MODE_COLOR, MODE_REF) else MODE_COLOR
+        self.mode = mode if mode in (MODE_COLOR, MODE_REF, MODE_APPEAR) else MODE_COLOR
         self.ref_path = ref or ''
         self.ref_threshold = float(ref_threshold)
         self._ref_img = None
@@ -89,6 +117,9 @@ class StateJudge(object):
         self.sim = 0.0                  # 参考图模式：相似度 = 1 - diff
         self.shift = (0, 0)             # 参考图模式：检测到的像素位移
         self.note = ''                  # 本帧给界面看的一句说明
+        self.hint_hit = None
+        self.hint_text = ''
+        self.appear = None
         self._n = 0
         self._cand = None
         self._cand_n = 0
@@ -110,9 +141,11 @@ class StateJudge(object):
         return self._ref_img
 
     def ready(self):
-        """配置是否完整（参考图模式必须有可读的参考图）。"""
+        """配置是否完整（参考图模式必须有可读的参考图；外观模式必须先学基线）。"""
         if self.mode == MODE_REF:
             return self._ref() is not None
+        if self.mode == MODE_APPEAR:
+            return bool(self.base)
         return True
 
     def reset(self):
@@ -127,7 +160,89 @@ class StateJudge(object):
     def _classify(self, roi):
         if self.mode == MODE_REF:
             return self._classify_ref(roi)
+        if self.mode == MODE_APPEAR:
+            return self._classify_appear(roi)
         return self._classify_color(roi)
+
+    # ------------------------------------------------------------------
+    def _hint_of(self, roi):
+        """第二通道：状态文字。返回 (True 命中 / False 未命中 / None 未核对, 原文)。
+
+        None 表示"这一路没结果"（没配关键字、OCR 不可用、框里读不出字）。
+        未核对**不等于正常**——只有 True 才能单独把结论推向"变了"，
+        False 只能作为"外观变了但文字没变"的反向佐证，不能把外观的报警压掉。
+        """
+        if self._hint is not None:          # 测试注入
+            try:
+                v = self._hint(roi)
+            except Exception:
+                return None, ''
+            return (None if v is None else bool(v)), ''
+        if not self.hint_keyword:
+            return None, ''
+        if self._hint_judge is None:
+            from .text import ST_ABSENT as TEXT_ABSENT
+            from .text import ST_FOUND as TEXT_FOUND
+            from .text import TextJudge
+            self._hint_judge = TextJudge(name=self.name, mode='ocr',
+                                         keyword=self.hint_keyword,
+                                         fuzzy=self.hint_fuzzy)
+            self._t_found, self._t_absent = TEXT_FOUND, TEXT_ABSENT
+        try:
+            v = self._hint_judge.update(roi)
+        except Exception:
+            return None, ''
+        text = (v.get('text') or '').strip()
+        st = v.get('state')
+        if st == self._t_absent:
+            return None, text
+        return (st == self._t_found), text
+
+    def _classify_appear(self, roi):
+        """外观基线 + 状态文字，联合表决。
+
+        单靠颜色会漏（灰/黄/灭灯都判不出来），单靠文字会漏（糊、栽字、换措辞），
+        两个一起看才稳：任一路说"变了"就报，两路都说"没变"才放行。
+        """
+        if roi is None or roi.size == 0 or roi.ndim != 3 or roi.shape[2] < 3:
+            return ST_UNKNOWN
+        if not self.base:
+            self.note = '还没学"正常外观"：框好区域后点"取当前画面为正常"'
+            return ST_ABSENT
+
+        fp = appearance.fingerprint(roi)
+        if fp is None:
+            self.note = '画面尺寸异常，读不出外观'
+            return ST_UNKNOWN
+        r = appearance.judge(self.base, fp, self.appear_threshold)
+        self.appear = r
+        self.sim = 1.0 - r['score']
+        self.ratio_g = self.ratio_r = 0.0
+
+        hit, htext = self._hint_of(roi)
+        self.hint_hit, self.hint_text = hit, htext
+
+        if r['changed']:
+            if hit is True:
+                self.note = '外观%s；状态文字也变了（识别到「%s」）—— 双证据' % (
+                    r['note'], htext or self.hint_keyword)
+            elif hit is False:
+                self.note = ('外观%s；状态文字没变（识别到「%s」），'
+                             '可能是同色异形，请核对画面' % (r['note'], htext or ''))
+            else:
+                self.note = '外观%s；状态文字未核对' % r['note']
+            return ST_DIFF
+
+        if hit is True:
+            self.note = ('外观没变，但状态文字已变（识别到「%s」）—— 以文字为准'
+                         % (htext or self.hint_keyword))
+            return ST_DIFF
+
+        if hit is False:
+            self.note = '与正常外观一致；状态文字也正常（「%s」）' % (htext or '')
+        else:
+            self.note = '与正常外观一致（%s）' % (r['note'] or '外观无明显变化')
+        return ST_MATCH
 
     def _classify_color(self, roi):
         if roi is None or roi.size == 0 or roi.ndim != 3 or roi.shape[2] < 3:
@@ -221,7 +336,7 @@ class StateJudge(object):
             self.state = self.raw
 
         # 期望状态之外（不含未知）才算异常；不确定单独按警告上报，见 runner
-        if self.mode == MODE_REF:
+        if self.mode in (MODE_REF, MODE_APPEAR):
             bad = self.state == ST_DIFF
         else:
             bad = self.state in (ST_IN, ST_OUT) and self.state != self.expect
@@ -245,6 +360,19 @@ class StateJudge(object):
                 text = '与正确状态一致'
             else:
                 text = '与正确状态不一致'
+            detail = self.note or text
+            ratio = self.sim
+        elif self.mode == MODE_APPEAR:
+            if state == ST_UNKNOWN:
+                text = '状态无法确认'
+            elif state == ST_ABSENT:
+                text = '还没学正常外观'
+            elif state == ST_WARMUP:
+                text = '初始化'
+            elif state == ST_MATCH:
+                text = '与正常外观一致'
+            else:
+                text = '外观或状态文字已变'
             detail = self.note or text
             ratio = self.sim
         else:
@@ -271,6 +399,10 @@ class StateJudge(object):
             'sim': self.sim,
             'ratio_g': self.ratio_g,
             'ratio_r': self.ratio_r,
+            # 外观模式的证据（界面/日志用）：哪一项变了、文字通道的结果
+            'appear': self.appear,
+            'hint_hit': self.hint_hit,
+            'hint_text': self.hint_text,
             'silence': 0.0,
             'countdown': 0.0,
             'detail': detail,

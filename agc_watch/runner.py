@@ -21,8 +21,8 @@ from .config import (CHECK_ORDER, KIND_FREEZE, KIND_SHORT, KIND_STATE,
 from .vision import roi as roi_mod
 from .vision.freeze import ST_BLOCKED, FreezeJudge
 from .vision.tstack import FrameStack
-from .vision.state import (MODE_REF, ST_ABSENT, ST_DIFF, ST_IN, ST_MATCH, ST_OUT,
-                           ST_UNKNOWN, StateJudge)
+from .vision.state import (MODE_APPEAR, MODE_REF, ST_ABSENT, ST_DIFF, ST_IN,
+                           ST_MATCH, ST_OUT, ST_UNKNOWN, StateJudge)
 from .vision.text import ST_ABSENT, ST_FOUND, ST_IDLE, TextJudge
 from .vision.textsnap import TextSnapshot
 
@@ -130,7 +130,12 @@ class TaskRunner(object):
                 mode=c.get('mode', 'color'),
                 ref=c.get('ref', ''),
                 ref_threshold=float(c.get('ref_threshold', 0.25)),
-                use_blob=bool(c.get('use_blob', True)))
+                use_blob=bool(c.get('use_blob', True)),
+                # 外观基线（V9）：不枚举颜色，只比"跟正常时长一样不一样"。
+                # 状态文字作为第二通道一起表决，两路任一变了都算状态变化。
+                base=c.get('base'),
+                appear_threshold=float(c.get('appear_threshold', 0.35)),
+                hint_keyword=c.get('hint_keyword', ''))
         return TextJudge(
             name=self.name,
             mode=c.get('mode', 'template'),
@@ -491,6 +496,17 @@ class TaskRunner(object):
         if kind == KIND_STATE:
             expect = self.judges[kind].expect
             mode = getattr(self.judges[kind], 'mode', 'color')
+            if mode == MODE_APPEAR:
+                if state == ST_DIFF:
+                    # 说明里已经写清是"外观变了"还是"文字变了"，还是两者都变
+                    return ('alarm', '压板状态已变：%s' % (v.get('detail') or '与正常外观不一致'))
+                if state == ST_ABSENT:
+                    return ('alarm', '状态判据还没学"正常外观"：这块区域目前无法判定状态，'
+                                    '请框好压板后点"取当前画面为正常"')
+                if state == ST_UNKNOWN:
+                    return ('alarm', '压板状态无法确认（读不出外观，'
+                                    '请检查框选区域与画面亮度）')
+                return None
             if mode == MODE_REF:
                 if state == ST_DIFF:
                     thr = float(self.judges[kind].ref_threshold)
@@ -518,6 +534,8 @@ class TaskRunner(object):
             return '画面已恢复变化，卡死解除'
         if kind == KIND_STATE:
             if state == ST_MATCH:
+                if v.get('mode') == MODE_APPEAR:
+                    return '已回到与正常外观一致'
                 return '已回到与正确状态图一致'
             return '压板状态已恢复（当前%s）' % (state or '—')
         return '指定文字已消失'

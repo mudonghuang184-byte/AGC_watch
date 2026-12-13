@@ -688,7 +688,7 @@ def main():
     for _ in range(6):
         app.processEvents()
     mode_ui = (dlg.cmb_state_mode.currentData() == 'ref'
-               and dlg.stack_state.currentIndex() == 1
+               and dlg.stack_state.currentIndex() == 2
                and dlg.ed_ref.text().endswith('_demo_state_ref.png'))
     dlg._test_ref()
     for _ in range(3):
@@ -1595,6 +1595,75 @@ def main():
              '是' if dlg32 else '否', '是' if undo32 else '否',
              'PASS' if ok_prefetch else 'FAIL'))
 
+    # 33) 外观基线（V9）：不挑颜色的"变没变"，且与状态文字联合表决。
+    #     现场诉求（2026-12-13）：压板退出不一定绿变红，可能变灰/变黄/灯灭；
+    #     颜色和状态也不该各判各的。这里验四件事——弹窗能切到这一页、
+    #     点一下能学到基线、配置能带着基线与关键字落盘、绿变灰真的会报。
+    def _plate(kind):
+        img = np.full((120, 160, 3), 26, np.uint8)
+        img[12:108, 12:148] = (52, 50, 48)
+        tone = {'in': (70, 200, 70), 'gray': (150, 150, 150)}
+        if kind in tone:
+            cv2.rectangle(img, (58, 38), (110, 92), tone[kind], -1)
+        return img
+
+    task_ap = make_task('s2', '压板外观', [0, 0, 1, 1],
+                        {KIND_STATE: {'on': True, 'mode': 'appear', 'D': 2}},
+                        cooldown=0, T_s=2)
+    dlg_ap = TaskDialog(json.loads(json.dumps(task_ap)), cfg_ref,
+                        frame_provider=lambda: _plate('in'))
+    dlg_ap.setStyleSheet(QSS)
+    dlg_ap.show()
+    for _ in range(5):
+        app.processEvents()
+    page_ok = (dlg_ap.cmb_state_mode.currentData() == 'appear'
+               and dlg_ap.stack_state.currentIndex() == 0
+               and not dlg_ap.ck_blob.isVisible())
+    dlg_ap._take_base()
+    for _ in range(3):
+        app.processEvents()
+    base_ok = bool(dlg_ap.task['checks'][KIND_STATE].get('base'))
+    dlg_ap.ck_hint.setChecked(True)
+    dlg_ap.ed_hint.setText('闭锁')
+    got_ap = dlg_ap._collect()['checks'][KIND_STATE]
+    save_ap = (got_ap.get('mode') == 'appear'
+               and got_ap.get('hint_keyword') == '闭锁'
+               and float(got_ap.get('appear_threshold', 0)) > 0.0
+               and bool(got_ap.get('base')))
+    dlg_ap.tabs.setCurrentIndex(2)          # 截图要落在"状态变化"页，便于人工核对排版
+    for _ in range(3):
+        app.processEvents()
+    dlg_ap.grab().save(os.path.join(ROOT, 'tests_data', 'task_dialog_appear.png'))
+    dlg_ap.close()
+    app.processEvents()
+    # 这条用例每次跑都会生成一张基线图；不清理就会在 templates 里越堆越多
+    base_img = (got_ap.get('base_img') or '')
+    if base_img and os.path.exists(base_img):
+        try:
+            os.remove(base_img)
+        except OSError:
+            pass
+
+    ap_checks = dict(got_ap)
+    ap_checks['hint_keyword'] = ''       # OCR 留给 selftest，这里只验外观通道
+    ap_task = make_task('s2', '压板外观', [0, 0, 1, 1],
+                        {KIND_STATE: ap_checks}, cooldown=0, T_s=2)
+    mon_ap = Monitor({'timing': {'T_s': 2}, 'judge': {'stack_frames': 0},
+                      'notify': {'cooldown': 0}, 'tasks': [ap_task]})
+    evs_ap = []
+    for t in (0, 2, 4):
+        evs_ap.extend(mon_ap.step(_plate('in'), float(t))['events'])
+    for t in (6, 8, 10):
+        evs_ap.extend(mon_ap.step(_plate('gray'), float(t))['events'])
+    alarm_ap = [e for e in evs_ap
+                if e['level'] == '严重' and '压板状态已变' in e.get('text', '')]
+    ok_appear = page_ok and base_ok and save_ap and bool(alarm_ap)
+    print('[33] 外观基线判定：切到该页=%s 学到基线=%s 配置落盘=%s '
+          '绿变灰报警=%s  %s'
+          % ('是' if page_ok else '否', '是' if base_ok else '否',
+             '是' if save_ap else '否', '是' if alarm_ap else '否',
+             'PASS' if ok_appear else 'FAIL'))
+
     # 收尾：把还在跑的线程停干净再退出。
     # 不这么做的话，进程退出时 Qt 会报 "QThread: Destroyed while thread is still
     # running" 并以 0xC0000409 硬退——stdout 缓冲区还没 flush，前面打印的结果
@@ -1622,7 +1691,7 @@ def main():
           and ok_tb_freeze and ok_window and ok_small_ocr
           and ok_screen_src and ok_evidence and ok_pending
           and ok_canvas and ok_panel and ok_split and ok_iso and ok_frame
-          and ok_del31 and ok_prefetch
+          and ok_del31 and ok_prefetch and ok_appear
           and log_ok and hint_ok
           and red >= 1 and (bool(serious) or not os.path.exists(VIDEO)))
     print('总体：%s' % ('通过' if ok else '失败'))

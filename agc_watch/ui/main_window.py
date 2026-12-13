@@ -1965,6 +1965,14 @@ class MainWindow(QMainWindow):
                 parts.append('状态 与参考图比对（允许差异 %.2f%s）'
                              % (float(s.get('ref_threshold', 0.25)),
                                 ('，%s' % name) if name else '，待上传图'))
+            elif s.get('mode') == 'appear':
+                # 外观基线不挑颜色，摘要里就别再写"期望投入"——那是颜色判别的口径，
+                # 写着会让人以为它还在按绿/红判。
+                head = '状态 外观基线' if s.get('base') else '状态 外观（待学基线）'
+                kw = (s.get('hint_keyword') or '').strip()
+                if kw:
+                    head += '＋文字「%s」' % (kw if len(kw) <= 8 else kw[:7] + '…')
+                parts.append('%s D=%ds' % (head, int(s.get('D', 30))))
             else:
                 parts.append('状态 期望%s（按颜色，D=%ds）'
                              % (s.get('expect', '投入'), int(s.get('D', 30))))

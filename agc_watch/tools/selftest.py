@@ -4,7 +4,7 @@
 跑法（在项目根目录）：
     python -m agc_watch.tools.selftest
 
-覆盖 18 项：
+覆盖 19 项：
   1 正常运行      -> 不应报警
   2 人为冻结      -> 报警时间回溯到"静止开始 + D"，不是 D + T_s
   3 采样混叠      -> 用 force 构造 T_s=60s 反例，证明混叠陷阱真实存在
@@ -20,6 +20,8 @@
  17 状态判据降频 -> 30 秒看一次不漏报不误报，填 0 恢复逐帧
  18 静态屏与时间轴 -> 纯色静止报卡死且时间=D；混叠自动规避；三类状态异常告警
                      OCR 抖动不掩盖卡死；读不出值不误报
+ 19 外观基线+文字  -> 绿变灰/变黄/变红/灯灭都报；同色曝光不误报；
+                     外观没变文字变也报（不把颜色和状态隔离开判）
 """
 
 import sys
@@ -712,6 +714,102 @@ def suite_static_and_timing():
     return ok
 
 
+def suite_state_appear():
+    """外观基线：不挑颜色的"变没变"，以及与状态文字的联合表决。
+
+    现场口径（2026-12-13）：压板退出不一定是绿变红，可能变灰、变黄，甚至灯灭；
+    颜色和状态文字也不该各判各的。所以这几条是硬要求——
+      · 绿 -> 灰 / 黄 / 红 / 灯灭  必须报（按颜色判时"灰"只会给"不确定"）
+      · 同色 + 曝光漂移            不许报（一天十趟现场就是这么来的）
+      · 外观没变但文字变了        必须报（文字是最直接的状态证据）
+      · 外观变了但文字没变        也要报，并说明"仅外观变化，请核对"
+    """
+    from ..runner import Monitor
+    from ..vision import appearance
+    from ..vision.state import MODE_APPEAR, ST_ABSENT, ST_DIFF, ST_MATCH, StateJudge
+
+    W, H = 640, 360
+    R = [0.30, 0.20, 0.34, 0.40]
+    IX, IY, IW, IH = 28, 46, 60, 40          # 指示块在 ROI 内的位置
+
+    def frame(kind='in', gain=1.0):
+        img = np.full((H, W, 3), 26, np.uint8)
+        x1, y1, x2, y2 = roi_mod.rect_to_px(R, W, H)
+        img[y1:y2, x1:x2] = (52, 50, 48)                      # ROI 底色
+        tone = {'in': (70, 200, 70), 'out': (70, 70, 225),
+                'gray': (150, 150, 150), 'yellow': (60, 210, 230)}
+        if kind in tone:                                       # 'dark' = 灯灭
+            cv2.rectangle(img, (x1 + IX, y1 + IY),
+                          (x1 + IX + IW, y1 + IY + IH), tone[kind], -1)
+        if gain != 1.0:
+            img = np.clip(img.astype(np.float32) * gain, 0, 255).astype(np.uint8)
+        return img
+
+    base = appearance.fingerprint(roi_mod.crop(frame('in'), R))
+
+    def one(kind, gain=1.0, **kw):
+        j = StateJudge(name='压板', mode=MODE_APPEAR, base=kw.pop('base', base),
+                       debounce=1, warmup_samples=0, **kw)
+        return j.update(roi_mod.crop(frame(kind, gain), R), 1.0)
+
+    v_same = one('in')
+    v_gain = one('in', gain=1.12)
+    v_gray = one('gray')
+    v_yellow = one('yellow')
+    v_out = one('out')
+    v_dark = one('dark')
+    v_no_base = one('in', base=None)
+
+    ok_same = v_same['state'] == ST_MATCH
+    ok_gain = v_gain['state'] == ST_MATCH
+    ok_gray = v_gray['state'] == ST_DIFF and '颜色' in v_gray['detail']
+    ok_yellow = v_yellow['state'] == ST_DIFF
+    ok_out = v_out['state'] == ST_DIFF
+    ok_dark = v_dark['state'] == ST_DIFF and '目标消失' in v_dark['detail']
+    ok_no_base = v_no_base['state'] == ST_ABSENT
+
+    # 文字通道：命中/未命中/未核对 三种表决结果
+    v_text_hit = one('in', hint_fn=lambda roi: True)
+    v_text_miss = one('gray', hint_fn=lambda roi: False)
+    v_text_na = one('gray', hint_fn=lambda roi: None)
+    ok_hit = v_text_hit['state'] == ST_DIFF and '文字' in v_text_hit['detail']
+    ok_miss = v_text_miss['state'] == ST_DIFF and '请核对' in v_text_miss['detail']
+    ok_na = v_text_na['state'] == ST_DIFF and '未核对' in v_text_na['detail']
+
+    # 端到端：0~60 正常 -> 60~100 变灰 -> 100 起恢复，走完整的 Monitor 链路
+    cfg = {'timing': {'T_s': 5}, 'judge': {'stack_frames': 0},
+           'notify': {'cooldown': 0},
+           'tasks': [{'id': 'p', 'name': '压板', 'enabled': True, 'rect': R,
+                      'cooldown': 0, 'T_s': 5,
+                      'checks': {'state': {'on': True, 'mode': 'appear',
+                                           'base': base,
+                                           'appear_threshold': 0.35, 'D': 10}}}]}
+    m = Monitor(cfg)
+    evs = []
+    for t in range(0, 140, 5):
+        kind = 'in' if (t < 60 or t >= 100) else 'gray'
+        evs.extend(m.step(frame(kind), float(t))['events'])
+    alarm_t = [e['ts'] for e in evs
+               if e['level'] == '严重' and '压板状态已变' in e.get('text', '')]
+    back = [e for e in evs if e['level'] == '恢复']
+    ok_alarm = bool(alarm_t) and 60 <= min(alarm_t) <= 75
+    ok_back = bool(back) and min(e['ts'] for e in back) <= 110
+
+    ok = (ok_same and ok_gain and ok_gray and ok_yellow and ok_out and ok_dark
+          and ok_no_base and ok_hit and ok_miss and ok_na and ok_alarm and ok_back)
+    print('%-22s 同图=%s 曝光=%s 变灰=%s 变黄=%s 变红=%s 灯灭=%s 缺基线=%s '
+          '文字命中=%s 文字未变=%s 未核对=%s 报警@%s 恢复=%s  %s'
+          % ('19 外观基线+文字',
+             '是' if ok_same else '否', '是' if ok_gain else '否',
+             '是' if ok_gray else '否', '是' if ok_yellow else '否',
+             '是' if ok_out else '否', '是' if ok_dark else '否',
+             '是' if ok_no_base else '否', '是' if ok_hit else '否',
+             '是' if ok_miss else '否', '是' if ok_na else '否',
+             min(alarm_t) if alarm_t else '—',
+             '是' if ok_back else '否', 'PASS' if ok else 'FAIL'))
+    return ok
+
+
 def main():
     screen = FakeScreen()
     T_s, D = 5.0, 120.0
@@ -765,6 +863,7 @@ def main():
     all_ok &= suite_cooldown()
     all_ok &= suite_store()
     all_ok &= suite_state_ref()
+    all_ok &= suite_state_appear()
     all_ok &= suite_ocr()
     all_ok &= suite_slowbeat()
     all_ok &= suite_static_and_timing()

@@ -1,6 +1,6 @@
 # AGC 盯屏守护（agc-watch）
 
-对 AGC（自动发电控制）上位机画面做**非侵入式外部视觉监测**：不装软件、不接数据接口，只靠"采集画面 + 比对外部画面变化"判断画面是否卡死、状态是否变化、指令时间是否还在刷新，异常时立刻报警。
+对 AGC（自动发电控制）上位机画面做**非侵入式外部视觉监测**：不装软件、不接数据接口，只靠"采集画面 + 比对外部画面变化"判断画面是否卡死、压板状态是否变化、指定文字是否出现，异常时立刻报警。
 
 面向的场景是集控室里 7×24 小时值守的 AGC 主机——调度指令按分钟下发，一旦上位机画面冻结、收不到新指令却没人发现，后果很直接。
 
@@ -17,18 +17,17 @@
 
 ---
 
-## 四类判据
+## 三类判据
 
 同一块 ROI 可以任意勾选组合，各类独立冷却、独立告警，共用一次 ROI 裁剪。
 
 | 判据 | 名称 | 判什么 | 手段 |
 |---|---|---|---|
 | `freeze` | 数据卡死 | 画面是否停止变化 | 帧差状态机：相邻采样灰度差分、减均值抵消曝光漂移 |
-| `state` | 状态 | 当前状态是否等于期望值 | 颜色判别，或与"正确状态"参考图比对 |
+| `state` | 状态 | 压板/指示灯是不是变了样 | **外观基线**：学一次"正常长什么样"，之后只看变没变（不挑颜色，绿变灰、变黄、灭灯都算）；可叠加状态文字（如"闭锁"）联合表决。另保留绿/红颜色判别与"正确状态"参考图比对 |
 | `text` | 文字 | 某个关键字是否存在 | 模板比对，或 OCR 关键字（含形近字还原与长词容错） |
-| `stamp` | 指令时间 | 调度指令时间是否还在推进 | OCR 抽值 + 跨多次采样比对 |
 
-`stamp` 直接回答"指令还在不在下发"，是值守时最关心的那个问题；`text` 用于"某行标签还在不在"。
+**为什么状态判据不按颜色枚举**：现场压板退出不止"绿变红"一种——有的变灰、变黄、变蓝，有的灯直接灭，换主题连投入色都变。按颜色加规则永远加不完。改成"学一次正常外观、只看变没变"，同时把旁边的状态文字（未闭锁 → 闭锁）作为第二个证据：任一路变了就报警，两路都没变才放行。颜色可能会变灰、变暗，但状态文字一定会变。
 
 ### 时间口径（设计红线）
 
@@ -118,8 +117,7 @@ python -m venv .venv
 
 ```bat
 .venv\Scripts\python.exe -m agc_watch.tools.selftest         :: 19 项判据自测
-.venv\Scripts\python.exe -m agc_watch.tools.ui_smoke         :: 31 项界面冒烟（约 4min）
-.venv\Scripts\python.exe -m agc_watch.tools.stamp_ocr_check  :: 真实 OCR 校验（--image 现场截图.png 标定 ROI）
+.venv\Scripts\python.exe -m agc_watch.tools.ui_smoke         :: 33 项界面冒烟（约 4min）
 ```
 
 OCR 状态可以直接查：
@@ -137,10 +135,10 @@ OCR 状态可以直接查：
 ```
 agc_watch/
   source/    采集：usb / screen / winsnap / stream / replay / canvas
-  vision/    判据：freeze / state / color / text / textsnap / stamp / ocr / tstack / roi / refcmp
+  vision/    判据：freeze / state / appearance / blob / color / text / textsnap / ocr / tstack / roi / refcmp
   ui/        界面：main_window / side_panel / region_wall / screen_frame / preview / task_dialog …
   alarm/     报警：声音 + 弹窗 + 截图
-  tools/     selftest / ui_smoke / stamp_ocr_check / frame_check / make_testvideo
+  tools/     selftest / ui_smoke / frame_check / make_testvideo
   app.py     编排：采集 → 判据 → 事件
   runner.py  任务执行与调度
   config.py  配置默认值、迁移、校验

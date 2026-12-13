@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
 from ..config import (CHECK_ORDER, D_OVER_T_S, FREEZE_MIN_D, KIND_FREEZE,
                       KIND_STATE, KIND_TEXT, KIND_NAMES, MIN_COOLDOWN,
                       checks_on, default_checks)
+from ..vision import appearance
 from ..vision import ocr as ocr_mod
 from ..vision import refcmp
 from ..vision import roi as roi_mod
@@ -328,8 +329,11 @@ class TaskDialog(QDialog):
         form = QFormLayout()
         form.setSpacing(8)
         self.cmb_state_mode = QComboBox()
+        # 顺序就是"越靠前越推荐"。外观基线放第一位：现场压板退出不止绿变红，
+        # 还有变灰/变黄/灭灯，按颜色枚举注定漏。
+        self.cmb_state_mode.addItem('按外观变化判别（不挑颜色，推荐）', 'appear')
         self.cmb_state_mode.addItem('按颜色判别（绿＝投入，红＝退出）', 'color')
-        self.cmb_state_mode.addItem('与"正确状态"图片比对（推荐用于非绿红目标）', 'ref')
+        self.cmb_state_mode.addItem('与"正确状态"图片比对', 'ref')
         self.cmb_state_mode.currentIndexChanged.connect(self._on_state_mode_changed)
         form.addRow('判定方式', self.cmb_state_mode)
         self.sp_gs_d = QSpinBox()
@@ -347,18 +351,115 @@ class TaskDialog(QDialog):
             '关掉则退回整块 ROI 的绿/红像素占比。\n'
             '框大了一圈、边上带进告警条红字或绿色标题栏时，差别很明显：'
             '占比会被无关像素带偏，按目标比不会。')
-        form.addRow('目标检测', self.ck_blob)
+        self.lbl_blob = QLabel('目标检测')
+        form.addRow(self.lbl_blob, self.ck_blob)
         lay.addLayout(form)
 
         self.stack_state = QStackedWidget()
+        self.stack_state.addWidget(self._page_state_appear())
         self.stack_state.addWidget(self._page_state_color())
         self.stack_state.addWidget(self._page_state_ref())
         lay.addWidget(self.stack_state)
         lay.addWidget(_hint('判不准时不会沉默：界面显示"不确定"或"未配置"，'
                             '并按警告提示一次。'))
+        # 文字通道的可用性要在这里说清：OCR 不可用时外观判定照常，
+        # 但"同时核对状态文字"这一路会静默失效——不说清楚就等于骗人。
+        st = ocr_mod.status()
+        if st.get('available'):
+            self.lbl_hint_state.setText('文字通道可用：%s' % (st.get('note') or st['label']))
+            self.lbl_hint_state.setStyleSheet('color:#6B7280;')
+        else:
+            self.lbl_hint_state.setText(
+                '文字通道不可用（%s）：勾选后也只会按外观判，不影响其它功能'
+                % (st.get('note') or st.get('label')))
+            self.lbl_hint_state.setStyleSheet('color:#A32D2D;')
         lay.addStretch(1)
         self._wire(self.g_state, [self.cmb_state_mode, self.sp_gs_d,
                                   self.ck_blob, self.stack_state])
+        return w
+
+    def _page_state_appear(self):
+        """外观基线页：学一次"正常时长什么样"，之后只看变没变。
+
+        这一页存在的理由：现场压板退出不止"绿变红"一种，还有变灰、变黄、
+        变蓝、灯灭；再往里加颜色规则只会越来越乱。学一次正常外观就绕过了
+        "哪种颜色算退出"这个永远答不全的问题。
+        """
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        hint = _hint('框到压板指示物（连旁边状态文字一起框上也行），在"状态正确"时'
+                     '点下面按钮学一次；之后只看变没变。')
+        hint.setToolTip('不挑颜色：绿变红、变灰、变黄、变蓝、灯灭都能判出来。\n'
+                        '学的是"指示物的外观"：颜色占比、明暗、面积、位置、形状。\n'
+                        '同一块区域换了机位、改了窗口大小或框选位置，要重新学一次。\n'
+                        '背景（底色、旁边的标题栏）不参与判定，框大一圈也不怕。')
+        lay.addWidget(hint)
+
+        row = QHBoxLayout()
+        self.btn_base_take = QPushButton('取当前画面为正常')
+        self.btn_base_take.setToolTip('把现在这一刻的外观记为"正常"。'
+                                      '务必在压板处于期望状态时点这一下。')
+        self.btn_base_take.clicked.connect(self._take_base)
+        self.btn_base_clear = QPushButton('清除')
+        self.btn_base_clear.clicked.connect(self._clear_base)
+        row.addWidget(self.btn_base_take)
+        row.addWidget(self.btn_base_clear)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        self.lbl_base = QLabel('基线预览')
+        self.lbl_base.setAlignment(Qt.AlignCenter)
+        self.lbl_base.setMinimumHeight(64)
+        self.lbl_base.setMaximumHeight(104)
+        self.lbl_base.setStyleSheet('background:#FAFBFC;border:1px dashed #E5E7EB;'
+                                    'border-radius:6px;color:#8A8F98;')
+        lay.addWidget(self.lbl_base)
+
+        self.lbl_base_info = QLabel('还没学正常外观')
+        self.lbl_base_info.setWordWrap(True)
+        self.lbl_base_info.setStyleSheet('color:#8A5A00;')
+        lay.addWidget(self.lbl_base_info)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        row2 = QHBoxLayout()
+        self.sl_appear = QSlider(Qt.Horizontal)
+        self.sl_appear.setRange(5, 90)
+        self.sl_appear.valueChanged.connect(self._update_appear_thr)
+        self.sl_appear.setToolTip('越小越灵敏（轻微色差就报），越大越迟钝。\n'
+                                  '现场先按默认 0.35，误报多就调大、漏报就调小。')
+        self.lbl_appear_thr = QLabel('0.35')
+        self.lbl_appear_thr.setMinimumWidth(38)
+        row2.addWidget(self.sl_appear, 1)
+        row2.addWidget(self.lbl_appear_thr)
+        form.addRow('变化阈值', row2)
+        lay.addLayout(form)
+
+        self.ck_hint = QCheckBox('同时核对状态文字（推荐）')
+        self.ck_hint.setToolTip(
+            '颜色可能会变灰、变暗、甚至灭灯，但状态文字一定会跟着变。\n'
+            '两路一起表决：外观变 或 文字变 都算状态变化；两个都没变才放行。\n'
+            '文字读不出时不拖累外观判定，也不会假装正常。')
+        self.ck_hint.toggled.connect(lambda _on: self.ed_hint.setEnabled(self.ck_hint.isChecked()))
+        lay.addWidget(self.ck_hint)
+
+        row3 = QHBoxLayout()
+        lab = QLabel('异常文字')
+        lab.setMinimumWidth(52)
+        row3.addWidget(lab)
+        self.ed_hint = QLineEdit()
+        self.ed_hint.setPlaceholderText('如 退出 / 闭锁 / 就地（出现即视为状态变化）')
+        self.ed_hint.setToolTip('只填"不正常时出现"的那个词，别填正常时的词。\n'
+                                '例如正常是"未闭锁"、退出后是"闭锁"，这里填"闭锁"。')
+        row3.addWidget(self.ed_hint, 1)
+        lay.addLayout(row3)
+
+        self.lbl_hint_state = QLabel('')
+        self.lbl_hint_state.setWordWrap(True)
+        lay.addWidget(self.lbl_hint_state)
         return w
 
     def _page_state_color(self):
@@ -596,10 +697,85 @@ class TaskDialog(QDialog):
 
     # ---------------------- 状态判据：参考图比对 ----------------------
     def _on_state_mode_changed(self, _idx):
-        is_ref = self.cmb_state_mode.currentData() == 'ref'
-        self.stack_state.setCurrentIndex(1 if is_ref else 0)
+        mode = self.cmb_state_mode.currentData() or 'appear'
+        self.stack_state.setCurrentIndex({'appear': 0, 'color': 1, 'ref': 2}.get(mode, 0))
+        # "按色块目标判断"只对颜色判别那一页有意义：外观基线自己就在找目标，
+        # 参考图比对是整幅比像素，都用不上这个开关。
+        is_color = (mode == 'color')
+        self.ck_blob.setVisible(is_color)
+        self.lbl_blob.setVisible(is_color)
         self._fit_stack(self.stack_state)
         QTimer.singleShot(0, self._apply_size)
+
+    def _update_appear_thr(self, val):
+        self.lbl_appear_thr.setText('%.2f' % (val / 100.0))
+
+    def _sync_base_preview(self):
+        """把基线图和摘要摊在页面上：学了没有、学的是什么样，一眼能看到。"""
+        c = self._state_cfg()
+        base = c.get('base')
+        img_path = (c.get('base_img') or '').strip()
+        img = refcmp.load_image(img_path) if (img_path and os.path.exists(img_path)) else None
+        if img is not None:
+            pm = _np_to_pixmap(img, 150)
+            if pm is not None:
+                self.lbl_base.setPixmap(pm)
+                self.lbl_base.setText('')
+        else:
+            self.lbl_base.setPixmap(QPixmap())
+            self.lbl_base.setText('基线预览')
+        if base:
+            self.lbl_base_info.setText('已学正常外观：%s' % appearance.describe(base))
+            self.lbl_base_info.setStyleSheet('color:#1B6E3C;')
+        else:
+            self.lbl_base_info.setText(
+                '还没学正常外观。这块区域的状态判据会显示"未配置"并按警告提示一次；'
+                '请在压板处于正常状态时点"取当前画面为正常"。')
+            self.lbl_base_info.setStyleSheet('color:#8A5A00;')
+
+    def _take_base(self):
+        """学一次正常外观。存两样东西：指纹（判定用）与截图（人工核对用）。"""
+        roi = self._roi_now()
+        if roi is None or roi.size == 0:
+            QMessageBox.information(self, '没有画面',
+                                    '请先开始采集（或载入回放），并让压板处于"正常状态"，'
+                                    '再点这个按钮。')
+            return
+        fp = appearance.fingerprint(roi)
+        if fp is None:
+            QMessageBox.warning(self, '读不出画面', '这块区域太小或格式异常，请重新框选。')
+            return
+        if not fp.get('has'):
+            QMessageBox.warning(
+                self, '没找到指示物',
+                '这块区域里看不出明显的压板指示物（色块 / 圆点 / 指示灯）。\n\n'
+                '请把区域框到指示物上。连旁边的状态文字一起框上没问题，'
+                '但别只框背景——背景学下来之后，任何画面变化都会被当成"状态变了"。')
+            return
+        if not os.path.isdir(TPLDIR):
+            os.makedirs(TPLDIR)
+        dst = os.path.join(TPLDIR, 'base_%s_%s.png'
+                           % (self.task.get('id', 't'), _now_tag()))
+        ok, buf = cv2.imencode('.png', roi)
+        if not ok:
+            QMessageBox.warning(self, '保存失败', '图像编码失败，请重试。')
+            return
+        try:
+            buf.tofile(dst)
+        except Exception as exc:
+            QMessageBox.warning(self, '保存失败',
+                                '基线图写入失败：%s\n请检查目录权限或磁盘空间。' % exc)
+            return
+        c = self._state_cfg()
+        c['base'] = fp
+        c['base_img'] = dst
+        self._sync_base_preview()
+
+    def _clear_base(self):
+        c = self._state_cfg()
+        c['base'] = None
+        c['base_img'] = ''
+        self._sync_base_preview()
 
     def _update_ref_thr(self, val):
         self.lbl_ref_thr.setText('%.2f' % (val / 100.0))
@@ -838,12 +1014,20 @@ class TaskDialog(QDialog):
         self.cmb_expect.setCurrentIndex(0 if s.get('expect', '投入') == '投入' else 1)
         self.ck_blob.setChecked(bool(s.get('use_blob', True)))
         self.sp_gs_d.setValue(int(s.get('D', 30)))
-        smode = self.cmb_state_mode.findData(s.get('mode', 'color'))
+        smode = self.cmb_state_mode.findData(s.get('mode', 'appear'))
         self.cmb_state_mode.setCurrentIndex(max(0, smode))
         self.sl_ref.setValue(max(2, min(80, int(round(
             float(s.get('ref_threshold', 0.25)) * 100)))))
         self.lbl_ref_thr.setText('%.2f' % (self.sl_ref.value() / 100.0))
+        self.sl_appear.setValue(max(5, min(90, int(round(
+            float(s.get('appear_threshold', 0.35)) * 100)))))
+        self.lbl_appear_thr.setText('%.2f' % (self.sl_appear.value() / 100.0))
+        kw = (s.get('hint_keyword') or '').strip()
+        self.ck_hint.setChecked(bool(kw))
+        self.ed_hint.setText(kw)
+        self.ed_hint.setEnabled(bool(kw))
         self._sync_ref_preview()
+        self._sync_base_preview()
         self._on_state_mode_changed(self.cmb_state_mode.currentIndex())
 
         # 配置里被自动修正过的痕迹（normalize_timing 写的 note）在这里摊开
@@ -901,12 +1085,17 @@ class TaskDialog(QDialog):
                                'ocr_text': self.ck_freeze_text.isChecked(),
                                'every': int(self.sp_freeze_every.value())})
         c[KIND_STATE].update({'on': self.g_state.isChecked(),
-                              'mode': self.cmb_state_mode.currentData() or 'color',
+                              'mode': self.cmb_state_mode.currentData() or 'appear',
                               'expect': self.cmb_expect.currentText(),
                               'use_blob': self.ck_blob.isChecked(),
                               'D': int(self.sp_gs_d.value()),
                               'ref': self.ed_ref.text().strip(),
-                              'ref_threshold': round(self.sl_ref.value() / 100.0, 2)})
+                              'ref_threshold': round(self.sl_ref.value() / 100.0, 2),
+                              'appear_threshold': round(self.sl_appear.value() / 100.0, 2),
+                              # 没勾"同时核对状态文字"就等于没配关键字：
+                              # 留着一个不生效的词，下次打开会以为它在起作用。
+                              'hint_keyword': (self.ed_hint.text().strip()
+                                               if self.ck_hint.isChecked() else '')})
         c[KIND_TEXT].update({'on': self.g_text.isChecked(),
                              'mode': self.cmb_mode.currentData(),
                              'template': self.ed_tpl.text().strip(),
@@ -938,6 +1127,14 @@ class TaskDialog(QDialog):
         if not self._check():
             return
         c = self.task['checks'][KIND_STATE]
+        if c.get('on') and c.get('mode') == 'appear' and not c.get('base'):
+            # 同参考图：不阻止保存，但要说清后果，否则上线后以为在盯，其实一直"未配置"
+            QMessageBox.information(
+                self, '还没学"正常外观"',
+                '这块区域选了"按外观变化判别"，但还没学正常外观。\n\n'
+                '保存后它可以参与监测，但状态那一项会显示"未配置"，并按警告提示一次，'
+                '直到你点"取当前画面为正常"或改回按颜色判别。\n\n'
+                '建议现在就在压板处于期望状态时点一下那个按钮。')
         if c.get('on') and c.get('mode') == 'ref' and not (c.get('ref') or '').strip():
             # 不阻止保存：用户可能想先把区域配好、等画面正常了再补参考图。
             # 但必须说清楚后果，否则上线后会以为"状态判据在工作"，其实一直是"未配置"。
