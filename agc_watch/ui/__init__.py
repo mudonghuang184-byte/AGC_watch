@@ -93,9 +93,14 @@ QSS = """
    所有 hex 都对应 DESIGN-SPEC.md 的 token，改动请同步那份文档。 */
 QMainWindow, QDialog { background: #F5F6F8; }
 QToolBar { background: #FFFFFF; border: 0; border-bottom: 1px solid #E5E7EB; padding: 7px 10px; spacing: 5px; }
-QToolBar QToolButton { padding: 7px 12px; border-radius: 6px; color: #1F2430; }
-QToolBar QToolButton:hover { background: #F5F6F8; }
-QToolBar QToolButton:checked { background: #E8F0FA; color: #1B5FA8; }
+/* 工具栏里的按钮实体是 QPushButton（见 main_window._build_ui），不是 QToolButton。
+   早前只写了 QToolBar QToolButton 规则，等于整组 hover/checked 态从未生效。
+   两种控件一起覆盖；状态色走 token：hover=bg，pressed/checked=brand-soft。 */
+QToolBar QPushButton, QToolBar QToolButton { border-radius: 6px; color: #1F2430; cursor: pointer; }
+QToolBar QToolButton { padding: 7px 12px; }
+QToolBar QPushButton:hover, QToolBar QToolButton:hover { background: #F5F6F8; border-color: #C9CED6; }
+QToolBar QPushButton:pressed, QToolBar QToolButton:pressed { background: #E8F0FA; color: #1B5FA8; }
+QToolBar QPushButton:checked, QToolBar QToolButton:checked { background: #E8F0FA; color: #1B5FA8; border-color: #C4D9EF; }
 QStatusBar { background: #FFFFFF; border-top: 1px solid #E5E7EB; color: #6B7280; }
 QGroupBox { background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 10px; margin-top: 10px;
             padding: 10px 10px 8px 10px; font-weight: 500; color: #1F2430; }
@@ -138,24 +143,34 @@ QComboBox QAbstractItemView::item:hover { background-color: #F0F5FC; color: #1B5
 
 QPushButton { background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 6px; padding: 6px 13px; color: #1F2430; }
 QPushButton:hover { border-color: #C9CED6; background: #FAFBFC; }
-QPushButton:pressed { background: #F0F1F3; }
+/* 按下态比 hover 再沉一级，给出明确的"点到了"反馈；只动颜色，不动尺寸 */
+QPushButton:pressed { background: #E8F0FA; border-color: #1B5FA8; color: #1B5FA8; }
 QPushButton:disabled { color: #9CA3AF; border-color: #F0F1F3; background: #FAFBFC; }
 QPushButton#primary { background: #1B5FA8; border-color: #1B5FA8; color: #FFFFFF; }
-QPushButton#primary:hover { background: #17508C; }
+QPushButton#primary:hover { background: #17508C; border-color: #17508C; }
+QPushButton#primary:pressed { background: #134473; border-color: #134473; color: #FFFFFF; }
 QPushButton#danger { background: #FFFFFF; border-color: #E0A9A9; color: #B33A3A; }
-QPushButton#danger:hover { background: #FDF1F1; }
+QPushButton#danger:hover { background: #FDECEA; border-color: #DC2626; color: #B3261E; }
+QPushButton#danger:pressed { background: #F9DAD7; border-color: #B3261E; }
 QPushButton#ok { background: #2E9E5B; border-color: #2E9E5B; color: #FFFFFF; }
-QPushButton#ok:hover { background: #288A4F; }
+QPushButton#ok:hover { background: #288A4F; border-color: #288A4F; }
+QPushButton#ok:pressed { background: #1F7040; border-color: #1F7040; }
 QPushButton#warn { background: #FFFFFF; border-color: #E3C88A; color: #8A5A00; }
+QPushButton#warn:hover { background: #FDF4E3; border-color: #D97706; }
+QPushButton#warn:pressed { background: #FBEBC9; border-color: #B45309; }
 QPushButton#flat { border: 0; background: transparent; color: #1B5FA8; padding: 4px 7px; }
-QPushButton#flat:hover { background: #F0F1F3; }
+QPushButton#flat:hover { background: #F0F5FC; }
+QPushButton#flat:pressed { background: #E8F0FA; color: #17508C; }
 /* 带下拉菜单的紧凑按钮（日志… / 确认…）：文字色按链接处理，去掉边框，
    但**保留** menu-indicator —— 抹掉它就看不出这里能展开了。 */
 QToolButton#flat { border: 0; background: transparent; color: #1B5FA8; padding: 3px 4px; }
-QToolButton#flat:hover { background: #F0F1F3; border-radius: 6px; }
+QToolButton#flat:hover { background: #F0F5FC; border-radius: 6px; }
+QToolButton#flat:pressed { background: #E8F0FA; }
 /* 可切换按钮（"隐藏任务"这类）：按下态要能看出来，否则用户不知道现在是开还是关 */
 QPushButton:checked { background: #E8F0FA; border-color: #C4D9EF; color: #1B5FA8; }
+QPushButton:checked:hover { background: #DCEAF9; border-color: #1B5FA8; }
 QPushButton#flat:checked { background: #E8F0FA; color: #1B5FA8; }
+QPushButton#flat:checked:hover { background: #DCEAF9; }
 /* ID 选择器比 :disabled 更具体，不单独写一条的话，禁用的红色按钮看起来还能点 */
 QPushButton#primary:disabled, QPushButton#danger:disabled,
 QPushButton#ok:disabled, QPushButton#warn:disabled, QPushButton#flat:disabled {
@@ -163,8 +178,8 @@ QPushButton#ok:disabled, QPushButton#warn:disabled, QPushButton#flat:disabled {
 
 QCheckBox { spacing: 6px; color: #1F2430; }
 QFrame#taskRow { background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 10px; }
-QFrame#taskRow:hover { border-color: #C9D4E2; background: #FCFDFE; }
-QFrame#taskRow[selected="true"] { border: 1px solid #1B5FA8; background: #F7FAFE; }
+QFrame#taskRow:hover { border-color: #C9CED6; background: #FAFBFC; }
+QFrame#taskRow[selected="true"] { border: 1px solid #1B5FA8; background: #F0F5FC; }
 QLabel#hint { color: #9CA3AF; }
 QLabel#sectionTitle { color: #1F2430; font-weight: 500; }
 QTabWidget::pane { border: 1px solid #E5E7EB; border-radius: 10px; background: #FFFFFF; top: 0px; }
@@ -182,9 +197,11 @@ QSlider::handle:horizontal { background: #1B5FA8; width: 12px; margin: -5px 0; b
    具体颜色由 Python 按勾选状态与健康度逐个设置（QSS 拿不到动态色）。 */
 QToolButton#chip {
     border-radius: 9px; padding: 1px 10px; min-height: 17px;
-    border: 1px dashed #C9CED6; background: #FFFFFF; color: #6B7280; }
-QToolButton#chip:hover { border-color: #9FB3C8; }
+    border: 1px dashed #C9CED6; background: #FFFFFF; color: #6B7280; cursor: pointer; }
+QToolButton#chip:hover { border-color: #1B5FA8; color: #1F2430; }
+QToolButton#chip:pressed { background: #E8F0FA; }
 QToolButton#chip:checked { border: 1px solid transparent; }
+QToolButton#chip:disabled { color: #9CA3AF; border-color: #E5E7EB; cursor: default; }
 
 /* 配置弹窗里可勾选的分组：标题左侧带勾选框 */
 QGroupBox#checkBox { margin-top: 12px; padding-top: 12px; }

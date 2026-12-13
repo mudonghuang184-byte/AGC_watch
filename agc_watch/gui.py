@@ -15,8 +15,8 @@ from PySide6.QtWidgets import QApplication
 from .ui.icon import app_icon
 from .ui.main_window import MainWindow
 
-APP_ID = 'ZhongGuangHe.AGC.Watchdog'
-SERVER_NAME = 'ZhongGuangHe.AGC.Watchdog.instance'
+APP_ID = 'AGC.Watchdog'
+SERVER_NAME = 'AGC.Watchdog.instance'
 
 
 def _set_app_user_model_id():
@@ -130,7 +130,7 @@ def _write_crash_log(text):
 def _run(argv=None):
     app = QApplication(argv if argv is not None else sys.argv)
     app.setApplicationName('AGC 盯屏守护')
-    app.setOrganizationName('中广核新能源湖北公司')
+    app.setOrganizationName('AGC Watchdog')
     _set_app_user_model_id()
     app.setWindowIcon(app_icon())
     # Fusion 风格不受 Windows 主题影响，QSS 表现最稳定（原生风格下圆角/边框常失效）
