@@ -503,7 +503,12 @@ class TaskRunner(object):
                     # 说明里已经写清是"外观变了"还是"文字变了"，还是两者都变
                     return ('alarm', '压板状态已变：%s' % (v.get('detail') or '与正常外观不一致'))
                 if state == ST_ABSENT:
-                    return ('alarm', '状态判据还没学"正常外观"：这块区域目前无法判定状态，'
+                    # 「还没学基线」是**配置没做完**，不是设备出事。早前这里按严重
+                    # 处理，结果一开监测、或者切换采集方式后跑到一条没学基线的任务，
+                    # 屏幕上立刻弹「异常提醒」——现场第一反应是"AGC 出事了"，实际上
+                    # 只是新任务还差一次"取当前画面为正常"。改成警告：横幅 + 日志 +
+                    # 任务行标红都在，够醒目，但不占用报警弹窗。
+                    return ('warn', '状态判据还没学"正常外观"：这块区域目前无法判定状态，'
                                     '请框好压板后点"取当前画面为正常"')
                 if state == ST_UNKNOWN:
                     return ('alarm', '压板状态无法确认（读不出外观，'
@@ -515,7 +520,8 @@ class TaskRunner(object):
                     return ('alarm', '状态已偏离正确状态图：差异 %.2f（阈值 %.2f）'
                             % (float(v.get('diff') or 0.0), thr))
                 if state == ST_ABSENT:
-                    return ('alarm', '状态判据未配置：没上传"正确状态"图片，'
+                    # 同上：配置缺失走警告，不弹报警窗。
+                    return ('warn', '状态判据未配置：没上传"正确状态"图片，'
                                     '这块区域目前无法判定状态')
                 return None
             if state in (ST_IN, ST_OUT):
@@ -610,8 +616,14 @@ class TaskRunner(object):
 
 
 class Monitor(object):
-    def __init__(self, cfg):
+    def __init__(self, cfg, grace_first=False):
         self.cfg = cfg
+        # 第一拍"只判不报"：采集方式刚切、配置刚热更新、或刚点了开始监测时，
+        # 画面与判据里的历史状态天然对不上（换了源、换了抓取范围、换了窗口），
+        # 这一拍必然得出"全变了"。让它算一遍把状态机推进到当前画面，
+        # 但把事件丢掉——否则切一次模式就弹一次"压板状态已变"。
+        # 只吞第一拍，第二拍起照常报，不影响"发现即报"。
+        self._grace = bool(grace_first)
         # 时域叠加的帧数：0/1 = 关闭（退回"只看当前帧"的旧行为）。
         # 放在这里而不是每个 TaskRunner 里，是因为帧只该存一份。
         judge_cfg = cfg.get('judge') or {}
@@ -627,6 +639,9 @@ class Monitor(object):
             v, evs = t.update(frame_bgr, now, stack=self.stack, force=force)
             results[t.id] = v
             events.extend(evs)
+        if self._grace and not force:
+            self._grace = False
+            events = []
         return {'t': now, 'tasks': results, 'events': events}
 
     def tick(self):

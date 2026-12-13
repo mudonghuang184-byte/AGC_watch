@@ -48,6 +48,7 @@ class SidePanel(QWidget):
     clearRegions = Signal()
     regionTasks = Signal()          # 按区域重建任务
     pickTask = Signal()             # 框选新任务（视频 / 整屏 / 窗口模式）
+    pickVideo = Signal()            # 回放模式：换一个视频文件
     captureChanged = Signal()       # 采集参数变了：落盘 + 必要时重启采集
     viewChanged = Signal(str)       # 'overview' / 'zoom'
     framesToggled = Signal(bool)    # 桌面上的可移动边框 开/关
@@ -123,6 +124,9 @@ class SidePanel(QWidget):
         h.setSpacing(4)
         self.btn_pick_video = QPushButton('选择视频…')
         self.btn_pick_video.setToolTip('换一个用于回放调参的视频文件')
+        # 只在"视频文件"来源下出现（见 load）；默认先藏起来，免得第一帧闪一下
+        self.btn_pick_video.setVisible(False)
+        self.btn_pick_video.clicked.connect(self.pickVideo.emit)
         h.addWidget(self.btn_pick_video)
         self.btn_more = QPushButton('更多设置…')
         self.btn_more.setObjectName('flat')
@@ -474,9 +478,14 @@ class SidePanel(QWidget):
                                       u.get('height', 1080), u.get('fps', 10)))
         elif kind == 'stream':
             url = (src.get('stream') or {}).get('url') or ''
-            self.lbl_video.setText('流：%s' % (url or '未填写地址'))
+            self.lbl_video.setText('流：%s' % (url or '未填写地址（去「更多设置…」里填）'))
         else:
-            self.lbl_video.setText('由其他程序推画面进来')
+            # 外部推流没有"本机可选的源"，必须说清看点在哪，否则用户会一直等画面
+            self.lbl_video.setText('外部推流：由其它程序调用接口推画面进来，'
+                                   '本机不主动取流（用法见「更多设置…」）')
+        # 「选择视频…」只对"视频文件"有意义：USB / 网络流 / 外部推流的画面都不来自
+        # 本机文件。早前它常驻，USB 模式下也摆着，看着像"要先上传一段视频"。
+        self.btn_pick_video.setVisible(kind == 'replay')
 
         sc = src.get('screen') or {}
         widgets = (self.cmb_scr_mode, self.sp_scr_interval, self.ck_frames)

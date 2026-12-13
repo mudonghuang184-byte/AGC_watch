@@ -3,7 +3,7 @@
 
     python -m agc_watch.tools.ui_smoke
 
-做三十四件事（编号与下面的 [n] 输出对应）：
+做三十五件事（编号与下面的 [n] 输出对应）：
 1. 建主窗口（多判据区域），注入判定结果后截图；
 2. 模拟拖拽新建区域 + 改名；
 3. 光标与"框选待命"：平时箭头，点按钮才十字，Esc 可退出；
@@ -40,6 +40,8 @@
     （现场"点框选一直打不开"的回归）；
 33. 外观基线判定：不挑颜色（绿变灰/黄/红/灯灭都报），可与状态文字联合表决；
 34. 锁定防误碰：锁上后画面框与桌面虚线框都拖不动、框选入口置灰，解锁即恢复；
+35. 采集面板跟着来源走：USB/外部推流不显示「选择视频…」、回放才显示；
+    设置里选「外部推流」内容区不再被藏成空白，网络流页有「测试连接」按钮；
 
 注意：不要设 QT_QPA_PLATFORM=offscreen。离屏插件没有字体库，
 中文会全部渲染成方块，看起来像"界面坏了"，其实是测试环境问题。
@@ -910,13 +912,15 @@ def main():
     td2.deleteLater()
     app.processEvents()
 
-    def _hit(val, word):
-        hits = [e for e in found.get(val, []) if e.get('level') == '严重'
+    def _hit(val, word, level='严重'):
+        hits = [e for e in found.get(val, []) if e.get('level') == level
                 and word in str(e.get('text', ''))]
         return bool(hits)
 
+    # "没上传图"是配置没做完，按警告上报（横幅 + 日志 + 任务行标红），
+    # 不进报警弹窗——否则换一次采集方式就弹一次"异常提醒"。
     ok_state_ui = (_hit('trip', '偏离') and _hit('unknown', '无法确认')
-                   and _hit('absent', '未配置'))
+                   and _hit('absent', '未配置', '警告'))
     if not ok_state_ui:
         # 失败时把三种故障各自捕获到的事件打出来。这一项最容易"偶发不过"，
         # 没有原始事件就只能猜；有它就一眼能看出是没上报、还是报了别的话。
@@ -1763,6 +1767,54 @@ def main():
              '是' if can_move else '否', '是' if frame_can else '否',
              'PASS' if ok_lock else 'FAIL'))
 
+    # ---- 35. 采集面板 / 设置页：跟着来源走，别再出现"用不上的控件"和空白页 ----
+    saved35 = json.loads(json.dumps(win.cfg))
+
+    def _panel_for(kind):
+        """把来源换成 kind，刷一遍面板，返回面板上那几个控件的可见性。"""
+        win.cfg['source']['type'] = kind
+        win._refresh_capture_panel()
+        for _ in range(2):
+            app.processEvents()
+        return (win.panel.btn_pick_video.isVisibleTo(win.panel),
+                win.panel.lbl_video.text())
+
+    pick_usb, txt_usb = _panel_for('usb')
+    pick_rep, _txt_rep = _panel_for('replay')
+    pick_ext, txt_ext = _panel_for('external')
+    # USB / 外部推流不该出现「选择视频…」——它们的画面都不来自本机文件
+    video_btn_ok = (not pick_usb) and pick_rep and (not pick_ext)
+    # 外部推流必须说清"等别的程序推"，否则现场会一直等画面
+    ext_text_ok = ('其它程序' in txt_ext) or ('推' in txt_ext)
+
+    from ..ui.settings_dialog import SettingsDialog
+    sdlg35 = SettingsDialog(win.cfg, autostart=False, cfg_path='')
+    sdlg35.setStyleSheet(QSS)
+    sdlg35.cmb_src.setCurrentIndex(sdlg35.cmb_src.findData('external'))
+    app.processEvents()
+    ext_page_ok = (sdlg35.stack.isVisibleTo(sdlg35)
+                   and sdlg35.stack.currentWidget() is sdlg35.stack.widget(4))
+    sdlg35.cmb_src.setCurrentIndex(sdlg35.cmb_src.findData('stream'))
+    app.processEvents()
+    stream_page_ok = (sdlg35.stack.currentWidget() is sdlg35.stack.widget(3)
+                      and sdlg35.btn_test_stream.isVisibleTo(sdlg35))
+    sdlg35.close()
+    sdlg35.deleteLater()
+    app.processEvents()
+
+    win.cfg = saved35
+    win.refresh_tasks()
+    win._refresh_capture_panel()
+    win._save_cfg()
+    app.processEvents()
+
+    ok_caps = (video_btn_ok and ext_text_ok and ext_page_ok and stream_page_ok)
+    print('[35] 采集面板跟来源走：USB无选视频=%s 回放有=%s 外部有说明=%s '
+          '设置·外部页可见=%s 网络流·测试按钮=%s  %s'
+          % ('是' if not pick_usb else '否', '是' if pick_rep else '否',
+             '是' if ext_text_ok else '否', '是' if ext_page_ok else '否',
+             '是' if stream_page_ok else '否', 'PASS' if ok_caps else 'FAIL'))
+
     # 收尾：把还在跑的线程停干净再退出。
     # 不这么做的话，进程退出时 Qt 会报 "QThread: Destroyed while thread is still
     # running" 并以 0xC0000409 硬退——stdout 缓冲区还没 flush，前面打印的结果
@@ -1790,7 +1842,7 @@ def main():
           and ok_tb_freeze and ok_window and ok_small_ocr
           and ok_screen_src and ok_evidence and ok_pending
           and ok_canvas and ok_panel and ok_split and ok_iso and ok_frame
-          and ok_del31 and ok_prefetch and ok_appear and ok_lock
+          and ok_del31 and ok_prefetch and ok_appear and ok_lock and ok_caps
           and log_ok and hint_ok
           and red >= 1 and (bool(serious) or not os.path.exists(VIDEO)))
     print('总体：%s' % ('通过' if ok else '失败'))

@@ -475,6 +475,7 @@ class MainWindow(QMainWindow):
         self.panel.removeRegion.connect(self._remove_region)
         self.panel.regionTasks.connect(self._rebuild_region_tasks)
         self.panel.pickTask.connect(self._hint_add)
+        self.panel.pickVideo.connect(self._pick_replay_video)
         self.panel.captureChanged.connect(self._on_capture_changed)
         self.panel.viewChanged.connect(self._set_view)
         self.panel.framesToggled.connect(self._on_frames_toggled)
@@ -1306,7 +1307,7 @@ class MainWindow(QMainWindow):
         if err:
             self._toast(err)
         if self._last_qimage is None:
-            self.preview.set_idle_text('还没有画面 · 检查采集设置，或点「开始监测」')
+            self._apply_idle_hint()
 
     def _hint_add(self):
         """点击后进入"框选待命"：光标变十字，框完一块自动退出。
@@ -1533,8 +1534,23 @@ class MainWindow(QMainWindow):
         self.panel.set_view(self._view_for_context(
             'zoom' if self._is_zoom() else 'tiles' if self._is_tiles()
             else 'overview'))
+        self._apply_idle_hint()
         self._sync_mode_buttons()
         self._sync_screen_frames()
+
+    def _apply_idle_hint(self):
+        """画面空着时，按当前来源给一句"接下来该做什么"。
+
+        外部推流是唯一一种"本机拿不到画面"的来源：选了它，画面区会一直空着，
+        不给说明的话现场只会觉得"这个模式是坏的"。
+        """
+        if self._last_qimage is not None:
+            return
+        kind = (self.cfg.get('source') or {}).get('type') or 'usb'
+        if kind == 'external':
+            self.preview.set_idle_text('外部推流 · 等其它程序推画面（本机不取流）')
+        else:
+            self.preview.set_idle_text('还没有画面 · 检查采集设置，或点「开始监测」')
 
     def _sync_mode_buttons(self):
         """工具栏里那些"只在某种采集方式下才有意义"的按钮，跟着模式显隐。"""
@@ -1679,10 +1695,10 @@ class MainWindow(QMainWindow):
         if new == old:
             return
         self._save_cfg()
-        self._push_config()
         # 选了"多块区域"却一块都没框：直接引导去框，别留个空配置在这里
         if sc.get('mode') == 'regions' and not sc.get('regions'):
             self._toast('还没有框区域，先框出要监视的几块')
+            self._push_config()
             QTimer.singleShot(80, self._pick_regions)
             return
         if new[0] != old[0]:
@@ -1693,7 +1709,11 @@ class MainWindow(QMainWindow):
         self._refresh_capture_panel()
         self._set_view(self._view_for_context())
         self._toast('采集设置已更新')
+        # 先重启（内部会 stop），再推配置：配置若在采集线程还活着的时候推下去，
+        # 它会拿新范围去判旧画面，那一拍必然报"状态变了"——现场看到的就是
+        # "换个抓取范围就弹一次异常提醒"。
         self._restart_if_running()
+        self._push_config()
 
     def _restart_if_running(self):
         """采集范围一变，正在跑的这一路必须重开：源对象是按旧范围建的。"""
@@ -1703,6 +1723,33 @@ class MainWindow(QMainWindow):
             return
         self.stop()
         QTimer.singleShot(120, self.start)
+
+    def _pick_replay_video(self):
+        """回放模式：换一个视频文件（侧栏「选择视频…」）。
+
+        只改"回放路径"这一项：不动任务、不动采集参数。换完立刻按新片子重开，
+        不用为了换个文件去开一遍设置弹窗。
+
+        这个按钮早前只是个摆设（没接任何槽，点了完全没反应），而且对 USB /
+        网络流 / 外部推流三种来源同样显示——那三种的画面根本不来自本机文件，
+        摆在那里只会让人以为"要先上传一段视频"。现在只有回放模式才出现。
+        """
+        if (self.cfg.get('source') or {}).get('type') != 'replay':
+            return
+        old = ((self.cfg.get('source') or {}).get('replay') or {}).get('path') or ''
+        path, _ = QFileDialog.getOpenFileName(
+            self, '选择回放视频', old or ROOT, '视频文件 (*.mp4 *.avi *.mkv *.mov)')
+        if not path:
+            return
+        self.cfg.setdefault('source', {}).setdefault('replay', {})['path'] = path
+        self._save_cfg()
+        self._refresh_capture_panel()
+        if self.worker is not None and self.worker.isRunning():
+            self.stop()
+            QTimer.singleShot(150, self.start)
+        else:
+            QTimer.singleShot(100, lambda: self._auto_preview(force=True))
+        self._toast('回放视频已更换：%s' % os.path.basename(path))
 
     # ==================================================================
     # 运行控制
@@ -2715,17 +2762,21 @@ class MainWindow(QMainWindow):
         self._apply_autostart(dlg.autostart)
         if not self._save_cfg():
             return
+        new_type = (self.cfg.get('source') or {}).get('type')
+        # 采集来源换了族（USB ↔ 桌面）：**先停采集，再推配置**。
+        # 反过来的顺序会留下几十毫秒的窗口：旧线程已经拿到新那套任务，却还在判
+        # 旧来源的画面。两套任务的坐标不在一个坐标系里，这一拍必然判出
+        # "状态全变了"，于是"切一次模式弹一次异常提醒"。顺序换过来就没这一拍。
+        if old_type != new_type and self.worker is not None:
+            self.stop()
         self._push_config()
         if (self.cfg.get('store') or {}).get('log_dir', 'logs') != old_log:
             self._load_today_log()
         else:
             self._refresh_log_hint()
-        new_type = (self.cfg.get('source') or {}).get('type')
         self._refresh_capture_panel()
         self._apply_self_hide()      # 隐身开关可能刚被改过
         if old_type != new_type:
-            if self.worker is not None:
-                self.stop()
             # USB ↔ 桌面：两套任务的坐标系不同，切换就把清单整套换掉
             self._switch_scope('采集来源已更换，点「开始监测」重新开始')
             # 换成视频类来源后先把画面显示出来：否则又回到"必须先点开始"那一步，

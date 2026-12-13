@@ -7,9 +7,10 @@
 
 import copy
 import os
+import threading
 import time
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog,
                                QFormLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -39,6 +40,11 @@ class SettingsDialog(QDialog):
         self.cfg = copy.deepcopy(cfg)
         self.autostart = bool(autostart)
         self.cfg_path = cfg_path
+        # 网络流"测试连接"用：线程里探，主线程轮询拿结果（不阻塞模态弹窗）
+        self._stream_result = None
+        self._stream_timer = QTimer(self)
+        self._stream_timer.setInterval(120)
+        self._stream_timer.timeout.connect(self._poll_stream_test)
         self._build()
         self._load()
 
@@ -250,27 +256,136 @@ class SettingsDialog(QDialog):
 
     def _page_stream(self):
         w = QWidget()
-        form = QFormLayout(w)
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        form = QFormLayout()
         form.setSpacing(8)
         self.ed_stream = QLineEdit()
         self.ed_stream.setPlaceholderText('rtsp://user:pass@192.168.1.64:554/Streaming/Channels/101')
         form.addRow('流地址', self.ed_stream)
-        form.addRow('', _hint('支持 RTSP / HTTP / RTMP。程序强制用 TCP 传输：'
-                              'UDP 丢包产生的花屏会被帧差判据误判成"画面在变"。'))
+        lay.addLayout(form)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.btn_test_stream = QPushButton('测试连接')
+        self.btn_test_stream.setToolTip('按这个地址取几帧，验证能不能连上、分辨率与耗时')
+        self.btn_test_stream.clicked.connect(self._test_stream)
+        row.addWidget(self.btn_test_stream)
+        self.lbl_stream_state = _hint('')
+        row.addWidget(self.lbl_stream_state, 1)
+        lay.addLayout(row)
+
+        lay.addWidget(_hint('支持 RTSP / HTTP / RTMP。程序强制用 TCP 传输：'
+                            'UDP 丢包产生的花屏会被帧差判据误判成"画面在变"。'))
+        lay.addWidget(_hint('接上以后用法和 USB 完全一样：画面区出现实时画面 → 「框选新任务」'
+                            '框出要盯的那块 → 判据、报警截图、日志全都照常，'
+                            'ROI 仍是 0~1 相对坐标，换分辨率不会失效。'))
+        lay.addStretch(1)
         return w
+
+    def _test_stream(self):
+        """在后台按当前地址取几帧，回报"能不能用、多大、多快"。
+
+        为什么要有这个按钮：RTSP 在现场是最容易卡在"地址对/不对"和"账号密码"上的，
+        没有它就只能配完保存 → 开始监测 → 看画面区是不是黑的，来回折腾。
+        """
+        url = self.ed_stream.text().strip()
+        if not url:
+            self.lbl_stream_state.setText('先填流地址')
+            return
+        self.btn_test_stream.setEnabled(False)
+        self.lbl_stream_state.setText('正在连接…（最长 8 秒，可继续改别的设置）')
+        self._stream_result = None
+
+        def work(u=url):
+            self._stream_result = self._probe_stream(u)
+
+        t = threading.Thread(target=work, name='stream-test')
+        t.daemon = True
+        t.start()
+        self._stream_timer.start()
+
+    def _poll_stream_test(self):
+        r = self._stream_result
+        if r is None:
+            return
+        self._stream_timer.stop()
+        if not self.isVisible():
+            return
+        self.btn_test_stream.setEnabled(True)
+        if r.get('ok'):
+            self.lbl_stream_state.setText(
+                '连上了：%d×%d，抓到 %d 帧，用时 %.1f 秒%s'
+                % (r['w'], r['h'], r['n'], r['cost'],
+                   ('，源帧率 %.0f' % r['fps']) if r.get('fps') else ''))
+            self.lbl_stream_state.setStyleSheet('color:#1B6E3C;')
+        else:
+            self.lbl_stream_state.setText('连不上：%s' % r.get('err'))
+            self.lbl_stream_state.setStyleSheet('color:#B3261E;')
+
+    @staticmethod
+    def _probe_stream(url):
+        """取几帧就走。返回 {'ok':bool, 'w','h','fps','n','cost' / 'err'}。"""
+        import cv2
+        os.environ.setdefault('OPENCV_FFMPEG_CAPTURE_OPTIONS', 'rtsp_transport;tcp')
+        t0 = time.time()
+        cap = None
+        try:
+            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+            if not cap.isOpened():
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+                cap = cv2.VideoCapture(url)
+            if not cap.isOpened():
+                return {'ok': False, 'err': '打不开（地址、账号密码、网络不通，'
+                                            '或对方不是视频流）'}
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            n = 0
+            deadline = time.time() + 6.0
+            while time.time() < deadline:
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    n += 1
+                    h, w = frame.shape[:2]
+                    if n >= 3:
+                        break
+                else:
+                    time.sleep(0.05)
+            cost = time.time() - t0
+            if not n:
+                return {'ok': False, 'err': '连上了但取不到画面（%.1f 秒内 0 帧）' % cost}
+            return {'ok': True, 'w': w, 'h': h, 'fps': fps, 'n': n, 'cost': cost}
+        except Exception as exc:
+            return {'ok': False, 'err': str(exc)}
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
 
     def _page_external(self):
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(4, 8, 4, 8)
-        lay.addWidget(_hint('外部推流：由其他程序把画面推给本应用，适合以后接微信机器人、'
-                            '解码器或第三方平台。'))
-        lay.addWidget(_hint('接口：\n'
+        lay.setSpacing(6)
+        lay.addWidget(_hint('这个模式没有"可直接播放的画面"：本机不主动去取流，'
+                            '由别的程序把画面推给本应用。所以选了它、又没程序在推，'
+                            '画面区就会一直空着——这是正常的，不是坏了。'))
+        lay.addWidget(_hint('适用场景：以后要接微信机器人、解码器、第三方平台，'
+                            '或自己写个小脚本把某路画面转发进来。'
+                            '现在的现场（USB 相机拍 AGC 屏）用不到它，直接用「USB 摄像头」。'))
+        lay.addWidget(_hint('接口（在推画面那一侧的程序里调用，不是在本应用界面里填）：\n'
                             '  from agc_watch.source.external import push_frame, push_jpeg\n'
                             '  push_frame(bgr_ndarray)   # OpenCV 图像\n'
                             '  push_jpeg(jpeg_bytes)     # 机器人/HTTP 收到的图片'))
-        lay.addWidget(_hint('判据侧只取最新一帧，对方推得快也不会堆积。'
-                            '若对方在卡死时仍持续推同一张旧图，冻结判据照样能识别。'))
+        lay.addWidget(_hint('判据侧只取最新一帧，推得快也不会堆积；'
+                            '对方卡死时仍持续推同一张旧图，卡死判据照样能识别。'))
         lay.addStretch(1)
         return w
 
@@ -440,7 +555,10 @@ class SettingsDialog(QDialog):
         order = [k for k, _ in SOURCE_TYPES]
         if kind in order:
             self.stack.setCurrentIndex(order.index(kind))
-            self.stack.setVisible(kind != 'external')
+            # 早前这里是 setVisible(kind != 'external')：外部推流"没有可配置项"，
+            # 于是把整块内容区藏了——连那页的说明一起藏掉，用户看到的是一片空白，
+            # 只能猜"这个模式怎么没内容"。说明恰恰是这页唯一的用处，必须显示。
+            self.stack.setVisible(True)
 
     def _pick_replay(self):
         path, _ = QFileDialog.getOpenFileName(self, '选择回放视频', '',

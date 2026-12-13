@@ -242,7 +242,8 @@ class MonitorWorker(QThread):
             self._rp_pos = 0.0
 
         cfg, _ = self._current_cfg()
-        monitor = Monitor(cfg)
+        # grace_first：刚起来/刚换采集方式的那一拍只判不报，见 runner.Monitor。
+        monitor = Monitor(cfg, grace_first=True)
         # V8：每条任务有自己的采样时间，循环按"最快那条"的节拍喂帧，
         # 任务内部再按自己的 T_s 决定判不判（见 TaskRunner.update 的采样闸）。
         T_s = monitor.tick()
@@ -303,7 +304,7 @@ class MonitorWorker(QThread):
 
             cfg, rebuild = self._current_cfg()
             if rebuild:
-                monitor = Monitor(cfg)
+                monitor = Monitor(cfg, grace_first=True)
                 T_s = monitor.tick()
 
             # 预览刷新率限制在 ~12fps，避免把 UI 线程的信号队列灌满
@@ -343,7 +344,7 @@ class MonitorWorker(QThread):
             self.failed.emit('没有可用的采集来源')
             return
         cfg, _ = self._current_cfg()
-        monitor = Monitor(cfg)
+        monitor = Monitor(cfg, grace_first=True)
         # V8：每条任务有自己的采样时间，循环按"最快那条"的节拍喂帧，
         # 任务内部再按自己的 T_s 决定判不判（见 TaskRunner.update 的采样闸）。
         T_s = monitor.tick()
@@ -357,7 +358,7 @@ class MonitorWorker(QThread):
             now = time.time()
             cfg, rebuild = self._current_cfg()
             if rebuild:
-                monitor = Monitor(cfg)
+                monitor = Monitor(cfg, grace_first=True)
                 T_s = monitor.tick()
 
             frame, ts, _ = self._source.read()
