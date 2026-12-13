@@ -4,7 +4,7 @@
 跑法（在项目根目录）：
     python -m agc_watch.tools.selftest
 
-覆盖 19 项：
+覆盖 20 项：
   1 正常运行      -> 不应报警
   2 人为冻结      -> 报警时间回溯到"静止开始 + D"，不是 D + T_s
   3 采样混叠      -> 用 force 构造 T_s=60s 反例，证明混叠陷阱真实存在
@@ -22,8 +22,11 @@
                      OCR 抖动不掩盖卡死；读不出值不误报
  19 外观基线+文字  -> 绿变灰/变黄/变红/灯灭都报；同色曝光不误报；
                      外观没变文字变也报（不把颜色和状态隔离开判）
+ 20 图片通道      -> 外观页里勾了"同时与正确状态图片比对"后一起表决；
+                     外观没变但图片对不上也报；勾了没图按未配置走
 """
 
+import os
 import sys
 import time
 
@@ -810,6 +813,79 @@ def suite_state_appear():
     return ok
 
 
+def suite_state_appear_ref():
+    """外观页的第三通道：与"正确状态"图片比对，和外观、文字一起表决。
+
+    现场诉求（2026-12-13）：状态页既然已经在"外观 + 状态文字"联合判，
+    图片也应该一起参与，而不是另起一种互相排斥的"判定方式"。这里验四件事：
+      · 三路都正常 -> 一致，说明里能看到图片差异数值
+      · 外观没变、图片对不上 -> 也要报（图片通道单独能起作用）
+      · 勾了图片却没有图 -> 未配置（fail-safe，不静默失效）
+      · 没勾图片时路径写错也不影响判定（老配置不受影响）
+    """
+    import shutil
+    import tempfile
+    from ..vision import appearance, refcmp
+    from ..vision.state import (MODE_APPEAR, ST_ABSENT, ST_DIFF, ST_MATCH,
+                                StateJudge)
+
+    W, H = 640, 360
+    R = [0.30, 0.20, 0.34, 0.40]
+    IX, IY, IW, IH = 28, 46, 60, 40
+
+    def frame(kind='in'):
+        img = np.full((H, W, 3), 26, np.uint8)
+        x1, y1, x2, y2 = roi_mod.rect_to_px(R, W, H)
+        img[y1:y2, x1:x2] = (52, 50, 48)
+        tone = {'in': (70, 200, 70), 'gray': (150, 150, 150)}
+        if kind in tone:
+            cv2.rectangle(img, (x1 + IX, y1 + IY),
+                          (x1 + IX + IW, y1 + IY + IH), tone[kind], -1)
+        return img
+
+    roi_in = roi_mod.crop(frame('in'), R)
+    base = appearance.fingerprint(roi_in)
+    tmpdir = tempfile.mkdtemp(prefix='agc_ref_')
+    try:
+        ref_in = os.path.join(tmpdir, 'ref_in.png')
+        ref_gray = os.path.join(tmpdir, 'ref_gray.png')
+        missing = os.path.join(tmpdir, 'not_exist.png')
+        ok_save = (refcmp.save_ref(roi_in, ref_in)
+                   and refcmp.save_ref(roi_mod.crop(frame('gray'), R), ref_gray))
+
+        def one(kind, **kw):
+            j = StateJudge(name='压板', mode=MODE_APPEAR,
+                           base=kw.pop('base', base), debounce=1,
+                           warmup_samples=0, ref_threshold=0.25, **kw)
+            return j, j.update(roi_mod.crop(frame(kind), R), 1.0)
+
+        _, v_ok = one('in', use_ref=True, ref=ref_in)
+        # 当前还是绿的（外观没变），但"正确状态图"记的是灰的 -> 图片通道单独报
+        _, v_img = one('in', use_ref=True, ref=ref_gray)
+        _, v_gray = one('gray', use_ref=True, ref=ref_in)
+        j_noimg, v_noimg = one('in', use_ref=True, ref=missing)
+        j_ignore, v_ignore = one('in', use_ref=False, ref=missing)
+
+        ok_ok = v_ok['state'] == ST_MATCH and '图片差异' in v_ok['detail']
+        ok_img = (v_img['state'] == ST_DIFF
+                  and '图片差异' in v_img['detail']
+                  and v_img.get('ref_ok') is False)
+        ok_gray = v_gray['state'] == ST_DIFF
+        ok_noimg = v_noimg['state'] == ST_ABSENT and not j_noimg.ready()
+        ok_ignore = v_ignore['state'] == ST_MATCH and j_ignore.ready()
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    ok = ok_save and ok_ok and ok_img and ok_gray and ok_noimg and ok_ignore
+    print('%-22s 存图=%s 三路一致=%s 仅图片不一致=%s 外观也变=%s '
+          '缺图=%s 未启用=%s  %s'
+          % ('20 图片通道', '是' if ok_save else '否',
+             '是' if ok_ok else '否', '是' if ok_img else '否',
+             '是' if ok_gray else '否', '是' if ok_noimg else '否',
+             '是' if ok_ignore else '否', 'PASS' if ok else 'FAIL'))
+    return ok
+
+
 def main():
     screen = FakeScreen()
     T_s, D = 5.0, 120.0
@@ -864,6 +940,7 @@ def main():
     all_ok &= suite_store()
     all_ok &= suite_state_ref()
     all_ok &= suite_state_appear()
+    all_ok &= suite_state_appear_ref()
     all_ok &= suite_ocr()
     all_ok &= suite_slowbeat()
     all_ok &= suite_static_and_timing()

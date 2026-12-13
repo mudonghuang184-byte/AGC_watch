@@ -46,6 +46,14 @@ def _hint(text):
     return lab
 
 
+def _rule():
+    """一条淡分隔线。用 QLabel 画，免得多引一个 QFrame。"""
+    lab = QLabel()
+    lab.setFixedHeight(1)
+    lab.setStyleSheet('background:#E5E7EB;')
+    return lab
+
+
 def _np_to_pixmap(bgr, max_w=260):
     if bgr is None or bgr.size == 0:
         return None
@@ -375,7 +383,8 @@ class TaskDialog(QDialog):
             self.lbl_hint_state.setStyleSheet('color:#A32D2D;')
         lay.addStretch(1)
         self._wire(self.g_state, [self.cmb_state_mode, self.sp_gs_d,
-                                  self.ck_blob, self.stack_state])
+                                  self.ck_blob, self.stack_state,
+                                  self.ck_use_ref, self.w_aref])
         return w
 
     def _page_state_appear(self):
@@ -460,7 +469,89 @@ class TaskDialog(QDialog):
         self.lbl_hint_state = QLabel('')
         self.lbl_hint_state.setWordWrap(True)
         lay.addWidget(self.lbl_hint_state)
+
+        # ---- 第三通道：与"正确状态"图片比对（可选）----
+        # 它不是一个独立的判定方式，而是并到这一页一起表决：外观、图片、文字
+        # 任一路说"变了"就报。默认关——整块 ROI 比像素，背景稍有变化就红。
+        lay.addSpacing(4)
+        lay.addWidget(_rule())
+        self.ck_use_ref = QCheckBox('同时与"正确状态"图片比对（可选，最严格）')
+        self.ck_use_ref.setToolTip(
+            '把上传的图片当第二把尺子：整块区域比色度、绿红占比、结构相关。\n'
+            '比外观基线严格得多——背景、旁边的标题栏、文字位置变了也算不一致，\n'
+            '所以只在"这块画面本来就该一模一样"时开。\n'
+            '换机位、改窗口大小、换分辨率后要重新上传；图片缺失时状态判据\n'
+            '按"未配置"提示，不会假装在判。')
+        self.ck_use_ref.toggled.connect(self._on_use_ref_toggled)
+        lay.addWidget(self.ck_use_ref)
+
+        self.w_aref = QWidget()
+        ra = QVBoxLayout(self.w_aref)
+        ra.setContentsMargins(0, 0, 0, 0)
+        ra.setSpacing(4)
+        r1 = QHBoxLayout()
+        self.ed_aref = QLineEdit()
+        self.ed_aref.setReadOnly(True)
+        self.ed_aref.setPlaceholderText('尚未上传图片')
+        r1.addWidget(self.ed_aref, 1)
+        self.btn_aref_up = QPushButton('上传…')
+        self.btn_aref_up.clicked.connect(lambda: self._upload_ref(True))
+        r1.addWidget(self.btn_aref_up)
+        ra.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        self.btn_aref_take = QPushButton('取当前画面为图')
+        self.btn_aref_take.clicked.connect(lambda: self._take_ref(True))
+        self.btn_aref_clear = QPushButton('清除')
+        self.btn_aref_clear.clicked.connect(self._clear_aref)
+        r2.addWidget(self.btn_aref_take)
+        r2.addWidget(self.btn_aref_clear)
+        r2.addStretch(1)
+        ra.addLayout(r2)
+
+        r3 = QHBoxLayout()
+        r3.addWidget(QLabel('允许差异'))
+        self.sl_aref = QSlider(Qt.Horizontal)
+        self.sl_aref.setRange(2, 80)
+        self.sl_aref.setToolTip('差异小于等于这个值算"一致"。默认 0.25：'
+                                '现场噪声实测差异小于 0.05，留有 5 倍余量')
+        self.sl_aref.valueChanged.connect(self._on_aref_thr)
+        self.lbl_aref_thr = QLabel('0.25')
+        self.lbl_aref_thr.setMinimumWidth(38)
+        r3.addWidget(self.sl_aref, 1)
+        r3.addWidget(self.lbl_aref_thr)
+        ra.addLayout(r3)
+        lay.addWidget(self.w_aref)
+        self.w_aref.setVisible(False)
         return w
+
+    def _on_use_ref_toggled(self, on):
+        """开/关图片通道：参数行只在开着时出现，省掉一坨长期不用的控件。"""
+        self.w_aref.setVisible(bool(on))
+        if on and not (self._state_cfg().get('ref') or '').strip():
+            self.lbl_hint_state.setText(
+                '图片比对已开启，但还没有图片：请在上传后点"取当前画面为图"。'
+                '没有图片时状态判据会显示"未配置"，并按警告提示一次。')
+            self.lbl_hint_state.setStyleSheet('color:#8A5A00;')
+        self._fit_stack(self.stack_state)
+        QTimer.singleShot(0, self._apply_size)
+
+    def _on_aref_thr(self, val):
+        self.lbl_aref_thr.setText('%.2f' % (val / 100.0))
+        # 两页两个滑条共用一份 ref_threshold：不跟着同步的话，
+        # 用户在这页调到 0.40、切到另一页看见 0.25，会以为没生效。
+        self.sl_ref.blockSignals(True)
+        self.sl_ref.setValue(val)
+        self.sl_ref.blockSignals(False)
+        self.lbl_ref_thr.setText('%.2f' % (val / 100.0))
+
+    def _clear_aref(self):
+        """清掉图片通道引用的图，并顺手把开关关掉——
+        留着一个"开着但没图"的配置，状态判据会一直报"未配置"。"""
+        self._clear_ref()
+        self.ck_use_ref.setChecked(False)
+        self.lbl_hint_state.setText('已清除图片比对')
+        self.lbl_hint_state.setStyleSheet('color:#8A8F98;')
 
     def _page_state_color(self):
         w = QWidget()
@@ -779,13 +870,19 @@ class TaskDialog(QDialog):
 
     def _update_ref_thr(self, val):
         self.lbl_ref_thr.setText('%.2f' % (val / 100.0))
+        # 外观页那个滑条和这里共用 ref_threshold，必须一起动
+        if getattr(self, 'sl_aref', None) is not None:
+            self.sl_aref.blockSignals(True)
+            self.sl_aref.setValue(val)
+            self.sl_aref.blockSignals(False)
+            self.lbl_aref_thr.setText('%.2f' % (val / 100.0))
 
     def _state_cfg(self):
         c = self.task.setdefault('checks', default_checks()).setdefault(
             KIND_STATE, dict(default_checks()[KIND_STATE]))
         return c
 
-    def _upload_ref(self):
+    def _upload_ref(self, use_ref=None):
         path, _f = QFileDialog.getOpenFileName(
             self, '选择一张"正确状态"的截图', '',
             '图片 (*.png *.jpg *.jpeg *.bmp);;所有文件 (*.*)')
@@ -832,8 +929,11 @@ class TaskDialog(QDialog):
         self._sync_ref_preview()
         self.lbl_ref_test.setText('已保存参考图，可点右侧"立即比对当前画面"验证')
         self.lbl_ref_test.setStyleSheet('color:#1B6E3C;')
+        if use_ref:
+            # 在外观页上传的：顺手把"同时比对图片"勾上，省一步
+            self.ck_use_ref.setChecked(True)
 
-    def _take_ref(self):
+    def _take_ref(self, use_ref=None):
         roi = self._roi_now()
         if roi is None or roi.size == 0:
             QMessageBox.information(self, '没有画面',
@@ -852,6 +952,8 @@ class TaskDialog(QDialog):
         self.lbl_ref_test.setText('已把当前画面存为参考图（%d × %d）'
                                   % (roi.shape[1], roi.shape[0]))
         self.lbl_ref_test.setStyleSheet('color:#1B6E3C;')
+        if use_ref:
+            self.ck_use_ref.setChecked(True)
 
     def _clear_ref(self):
         c = self._state_cfg()
@@ -867,6 +969,10 @@ class TaskDialog(QDialog):
         path = (self._state_cfg().get('ref') or '').strip()
         self.ed_ref.setText(path)
         self.ed_ref.setCursorPosition(0)
+        # 外观页那行只读路径跟着走，两页看到的是同一份配置
+        if getattr(self, 'ed_aref', None) is not None:
+            self.ed_aref.setText(path)
+            self.ed_aref.setCursorPosition(0)
         img = refcmp.load_image(path) if path else None
         if img is None:
             self.lbl_ref.setPixmap(QPixmap())
@@ -1026,6 +1132,8 @@ class TaskDialog(QDialog):
         self.ck_hint.setChecked(bool(kw))
         self.ed_hint.setText(kw)
         self.ed_hint.setEnabled(bool(kw))
+        self.ck_use_ref.setChecked(bool(s.get('use_ref', False)))
+        self.w_aref.setVisible(self.ck_use_ref.isChecked())
         self._sync_ref_preview()
         self._sync_base_preview()
         self._on_state_mode_changed(self.cmb_state_mode.currentIndex())
@@ -1092,6 +1200,8 @@ class TaskDialog(QDialog):
                               'ref': self.ed_ref.text().strip(),
                               'ref_threshold': round(self.sl_ref.value() / 100.0, 2),
                               'appear_threshold': round(self.sl_appear.value() / 100.0, 2),
+                              # 第三通道：外观页里勾了才生效
+                              'use_ref': bool(self.ck_use_ref.isChecked()),
                               # 没勾"同时核对状态文字"就等于没配关键字：
                               # 留着一个不生效的词，下次打开会以为它在起作用。
                               'hint_keyword': (self.ed_hint.text().strip()
@@ -1144,6 +1254,14 @@ class TaskDialog(QDialog):
                 '保存后它可以正常参与监测，但状态那一项会显示"未配置"，并按警告提示一次，'
                 '直到你上传图片或改回按颜色判别。\n\n'
                 '建议现在就点"取当前画面为参考图"（画面处于正确状态时）或"上传图片…"。')
+        if c.get('on') and c.get('mode') == 'appear' and c.get('use_ref') \
+                and not (c.get('ref') or '').strip():
+            QMessageBox.information(
+                self, '开了图片比对，但还没有图片',
+                '这块区域勾了"同时与正确状态图片比对"，但还没有图。\n\n'
+                '保存后状态那一项会显示"未配置"，并按警告提示一次——因为这一路'
+                '本该参与的判定缺席了，不能假装正常。\n\n'
+                '建议现在就点"取当前画面为图"（画面处于正确状态时），或取消勾选。')
         super(TaskDialog, self).accept()
 
     def result_task(self):

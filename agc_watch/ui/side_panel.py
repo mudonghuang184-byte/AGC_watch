@@ -61,6 +61,8 @@ class SidePanel(QWidget):
         self.setMinimumWidth(228)
         self.setMaximumWidth(460)
         self._kind = 'video'
+        self._locked = False
+        self._region_del_btns = []
         self._build()
 
     # ------------------------------------------------------------------
@@ -370,6 +372,19 @@ class SidePanel(QWidget):
         self.ck_frames.setChecked(bool(on))
         self.ck_frames.blockSignals(False)
 
+    def set_locked(self, on):
+        """锁定：把"能改区域"的入口都置灰（框选、添加、重建、逐行删除）。
+
+        只灰不隐藏——按钮突然消失会让人以为功能被删了；灰着还能点开 tooltip
+        看到"先解锁"，比什么都没有强。
+        """
+        self._locked = bool(on)
+        self.btn_add.setEnabled(not self._locked)
+        self.btn_pick_regions.setEnabled(not self._locked)
+        self.btn_region_tasks.setEnabled(not self._locked)
+        for b in self._region_del_btns:
+            b.setEnabled(not self._locked)
+
     def set_regions(self, regions):
         """regions: [{'id','rect','name'}]，name 是它对应任务的名字。"""
         while self.region_lay.count():
@@ -399,6 +414,11 @@ class SidePanel(QWidget):
             h.addWidget(btn)
             self.region_lay.addWidget(row)
         self.lbl_regions_empty.setVisible(not regions)
+        # 逐行删除按钮：锁定时不重建列表也要保持禁用（列表可能刚刷新过）
+        self._region_del_btns = [self.region_lay.itemAt(i).widget().findChildren(QPushButton)[0]
+                                 for i in range(self.region_lay.count())]
+        for b in self._region_del_btns:
+            b.setEnabled(not self._locked)
 
     # ------------------------------------------------------------------
     def reload_windows(self, keep=True):

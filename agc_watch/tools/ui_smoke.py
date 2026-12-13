@@ -3,7 +3,7 @@
 
     python -m agc_watch.tools.ui_smoke
 
-做三十二件事（编号与下面的 [n] 输出对应）：
+做三十四件事（编号与下面的 [n] 输出对应）：
 1. 建主窗口（多判据区域），注入判定结果后截图；
 2. 模拟拖拽新建区域 + 改名；
 3. 光标与"框选待命"：平时箭头，点按钮才十字，Esc 可退出；
@@ -38,6 +38,8 @@
 31. 删任务连带删区域（框收掉、任务不复活）＋ 抓屏隐身（运行设上、停止撤掉）；
 32. 视频类模式没开始时点「框选新任务」能自己取一帧画面并自动进待命
     （现场"点框选一直打不开"的回归）；
+33. 外观基线判定：不挑颜色（绿变灰/黄/红/灯灭都报），可与状态文字联合表决；
+34. 锁定防误碰：锁上后画面框与桌面虚线框都拖不动、框选入口置灰，解锁即恢复；
 
 注意：不要设 QT_QPA_PLATFORM=offscreen。离屏插件没有字体库，
 中文会全部渲染成方块，看起来像"界面坏了"，其实是测试环境问题。
@@ -1623,29 +1625,45 @@ def main():
     for _ in range(3):
         app.processEvents()
     base_ok = bool(dlg_ap.task['checks'][KIND_STATE].get('base'))
+    # 图片通道：外观页里"取当前画面为图"后应自动勾上开关，且两页路径同步
+    dlg_ap._take_ref(True)
+    for _ in range(3):
+        app.processEvents()
+    ref_ok = (dlg_ap.ck_use_ref.isChecked()
+              # 用 isHidden 而不是 isVisible：这一页此刻不是当前页签，祖先被
+              # QStackedWidget 显式藏了，isVisible / isVisibleTo 都恒为 False；
+              # isHidden 只看"自己有没有被 setVisible(False)"，正是要判的东西
+              and not dlg_ap.w_aref.isHidden()
+              and dlg_ap.ed_aref.text().endswith('.png')
+              and dlg_ap.ed_aref.text() == dlg_ap.ed_ref.text())
     dlg_ap.ck_hint.setChecked(True)
     dlg_ap.ed_hint.setText('闭锁')
     got_ap = dlg_ap._collect()['checks'][KIND_STATE]
     save_ap = (got_ap.get('mode') == 'appear'
                and got_ap.get('hint_keyword') == '闭锁'
                and float(got_ap.get('appear_threshold', 0)) > 0.0
-               and bool(got_ap.get('base')))
+               and bool(got_ap.get('base'))
+               and got_ap.get('use_ref') is True
+               and (got_ap.get('ref') or '').endswith('.png'))
     dlg_ap.tabs.setCurrentIndex(2)          # 截图要落在"状态变化"页，便于人工核对排版
     for _ in range(3):
         app.processEvents()
     dlg_ap.grab().save(os.path.join(ROOT, 'tests_data', 'task_dialog_appear.png'))
     dlg_ap.close()
     app.processEvents()
-    # 这条用例每次跑都会生成一张基线图；不清理就会在 templates 里越堆越多
-    base_img = (got_ap.get('base_img') or '')
-    if base_img and os.path.exists(base_img):
-        try:
-            os.remove(base_img)
-        except OSError:
-            pass
+    # 这条用例每次跑都会生成基线图与参考图；不清理就会在 templates 里越堆越多
+    for img_path in ((got_ap.get('base_img') or ''), (got_ap.get('ref') or '')):
+        if img_path and os.path.exists(img_path):
+            try:
+                os.remove(img_path)
+            except OSError:
+                pass
 
     ap_checks = dict(got_ap)
     ap_checks['hint_keyword'] = ''       # OCR 留给 selftest，这里只验外观通道
+    # 图片文件上面已删掉，端到端这段只验外观通道（图片通道由 selftest 第 20 项验）
+    ap_checks['use_ref'] = False
+    ap_checks['ref'] = ''
     ap_task = make_task('s2', '压板外观', [0, 0, 1, 1],
                         {KIND_STATE: ap_checks}, cooldown=0, T_s=2)
     mon_ap = Monitor({'timing': {'T_s': 2}, 'judge': {'stack_frames': 0},
@@ -1657,12 +1675,93 @@ def main():
         evs_ap.extend(mon_ap.step(_plate('gray'), float(t))['events'])
     alarm_ap = [e for e in evs_ap
                 if e['level'] == '严重' and '压板状态已变' in e.get('text', '')]
-    ok_appear = page_ok and base_ok and save_ap and bool(alarm_ap)
-    print('[33] 外观基线判定：切到该页=%s 学到基线=%s 配置落盘=%s '
-          '绿变灰报警=%s  %s'
+    ok_appear = page_ok and base_ok and ref_ok and save_ap and bool(alarm_ap)
+    print('[33] 外观基线判定：切到该页=%s 学到基线=%s 图片通道接通=%s '
+          '配置落盘=%s 绿变灰报警=%s  %s'
           % ('是' if page_ok else '否', '是' if base_ok else '否',
-             '是' if save_ap else '否', '是' if alarm_ap else '否',
-             'PASS' if ok_appear else 'FAIL'))
+             '是' if ref_ok else '否', '是' if save_ap else '否',
+             '是' if alarm_ap else '否', 'PASS' if ok_appear else 'FAIL'))
+
+    # 34) 锁定（防误碰）：一个开关管住"所有能改区域几何形状"的入口。
+    #     现场诉求（2026-12-13）：软件要长期开着，手一抖拖了框、误拖空白处、
+    #     右键删掉一块，盯了几天的配置就变了。锁定后：画面上的框不能移动/缩放，
+    #     桌面虚线框不能拖，侧栏的框选/添加/重建/删除全部置灰。
+    win.preview.set_rois([{'name': '锁测试', 'label': '锁测试',
+                           'rect': [0.40, 0.40, 0.20, 0.20], 'kinds': []}])
+    win.preview.set_selected('锁测试')
+    if win.preview._img is None:
+        win.preview.set_frame(QImage(320, 180, QImage.Format_RGB888))
+    for _ in range(3):
+        app.processEvents()
+    fit = win.preview._fit_rect()
+    center = QPointF(fit.x() + fit.width() * 0.5, fit.y() + fit.height() * 0.5)
+
+    def _press(w, pos):
+        w.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, pos,
+                                      w.mapToGlobal(pos.toPoint()),
+                                      Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+
+    def _move(w, pos):
+        w.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, pos,
+                                     w.mapToGlobal(pos.toPoint()),
+                                     Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+
+    def _release(w, pos):
+        w.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, pos,
+                                        w.mapToGlobal(pos.toPoint()),
+                                        Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+
+    from ..ui.screen_frame import ScreenFrame
+    sframe = ScreenFrame('r_lock', [0.10, 0.10, 0.20, 0.20],
+                         QRect(0, 0, 1920, 1080))
+    sframe.show()
+    app.processEvents()
+
+    win.btn_lock.setChecked(True)
+    app.processEvents()
+    lock_on = (win.preview.locked()
+               and not win.panel.btn_add.isEnabled()
+               and (win.cfg.get('window') or {}).get('locked') is True)
+    sframe.set_locked(True)
+
+    before = list(win.preview._rois[0]['rect'])
+    _press(win.preview, center)
+    _move(win.preview, QPointF(center.x() + 44, center.y() + 33))
+    _release(win.preview, QPointF(center.x() + 44, center.y() + 33))
+    win._hint_add()                        # 锁定时点"框选新任务"也不该进待命
+    app.processEvents()
+    stay = (list(win.preview._rois[0]['rect']) == before
+            and not win.preview.armed())
+
+    edge = QPointF(sframe.width() - 6, sframe.height() / 2.0)
+    _press(sframe, edge)
+    _move(sframe, QPointF(edge.x() - 60, edge.y()))
+    frame_stay = sframe._drag is None
+
+    win.btn_lock.setChecked(False)
+    sframe.set_locked(False)
+    app.processEvents()
+    unlock_ok = (not win.preview.locked()
+                 and win.panel.btn_add.isEnabled()
+                 and (win.cfg.get('window') or {}).get('locked') is False)
+    _press(win.preview, center)
+    can_move = (win.preview._mode == 'move')
+    _release(win.preview, center)
+    _press(sframe, edge)
+    frame_can = sframe._drag is not None
+    _release(sframe, edge)
+    sframe.close()
+    sframe.deleteLater()
+    app.processEvents()
+
+    ok_lock = (lock_on and stay and frame_stay and unlock_ok
+               and can_move and frame_can)
+    print('[34] 锁定防误碰：锁上=%s 画面框拖不动=%s 桌面框拖不动=%s '
+          '解锁恢复=%s 画面可拖=%s 桌面可拖=%s  %s'
+          % ('是' if lock_on else '否', '是' if stay else '否',
+             '是' if frame_stay else '否', '是' if unlock_ok else '否',
+             '是' if can_move else '否', '是' if frame_can else '否',
+             'PASS' if ok_lock else 'FAIL'))
 
     # 收尾：把还在跑的线程停干净再退出。
     # 不这么做的话，进程退出时 Qt 会报 "QThread: Destroyed while thread is still
@@ -1691,7 +1790,7 @@ def main():
           and ok_tb_freeze and ok_window and ok_small_ocr
           and ok_screen_src and ok_evidence and ok_pending
           and ok_canvas and ok_panel and ok_split and ok_iso and ok_frame
-          and ok_del31 and ok_prefetch and ok_appear
+          and ok_del31 and ok_prefetch and ok_appear and ok_lock
           and log_ok and hint_ok
           and red >= 1 and (bool(serious) or not os.path.exists(VIDEO)))
     print('总体：%s' % ('通过' if ok else '失败'))

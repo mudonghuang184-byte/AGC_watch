@@ -135,6 +135,10 @@ class MainWindow(QMainWindow):
         self._refresh_badge()
         self._load_today_log()
         self._refresh_capture_panel()
+        # 恢复上次的锁定状态：锁是"我现在不要改它"，重启不该悄悄解开。
+        # quiet=True：启动时别弹"已锁定"的提示，安静恢复就好。
+        self._apply_lock(bool((self.cfg.get('window') or {}).get('locked', False)),
+                         persist=False, quiet=True)
         # 分隔器的初值要等 QSS 生效、布局跑完一遍才算得准，推到第一拍再定。
         QTimer.singleShot(0, self._apply_metrics)
         # 视频类采集方式一进界面就先抓一帧：先看到画面，才谈得上框选任务。
@@ -262,6 +266,17 @@ class MainWindow(QMainWindow):
         self.btn_frames.toggled.connect(self._on_frames_toggled)
         self.act_frames = tb.addWidget(self.btn_frames)
         self.act_frames.setVisible(False)      # 只有桌面多块区域模式才出现
+
+        # 锁定：值班时最怕"手一抖"——拖一下边框、误拖空白处、右键删一块，
+        # 盯了几天的区域配置就变了。锁上之后位置与大小都改不了（所有模式通用），
+        # 要改再点一下解锁。状态落盘，重启后保持上次的选择。
+        self.btn_lock = QPushButton('锁定')
+        self.btn_lock.setObjectName('flat')
+        self.btn_lock.setCheckable(True)
+        self.btn_lock.setToolTip('锁定所有区域的位置与大小：'
+                                 '锁定后不能框选、拖动、缩放、删除')
+        self.btn_lock.toggled.connect(self._apply_lock)
+        tb.addWidget(self.btn_lock)
 
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -1300,6 +1315,9 @@ class MainWindow(QMainWindow):
         但"没有画面"在 USB / 视频文件 / 网络流三种模式下现在会自动去取一帧
         （取到就自动进待命），不再要求用户先点"开始监测"绕一圈。
         """
+        if self._is_locked():
+            self._toast('区域已锁定：先点工具栏「锁定」解锁，才能框选新任务')
+            return
         if self.preview.armed():
             self.preview.set_armed(False)
             return
@@ -1382,6 +1400,9 @@ class MainWindow(QMainWindow):
         框完即任务，任务框等于这个区域本身。所以软件里不需要、也不应该再框一次
         （画面上那张"整幅 + 区域框"的视图在多块区域模式下根本不会出现）。
         """
+        if self._is_locked():
+            self._toast('区域已锁定：先解锁再添加区域（防止误碰改坏已有区域）')
+            return
         from .screen_pick import pick_regions
         sc = self.cfg.setdefault('source', {}).setdefault('screen', {})
         idx = int(sc.get('index', 0) or 0)
@@ -1415,6 +1436,9 @@ class MainWindow(QMainWindow):
         self._restart_if_running()
 
     def _remove_region(self, rid):
+        if self._is_locked():
+            self._toast('区域已锁定：解锁后才能删除区域')
+            return
         sc = self.cfg.setdefault('source', {}).setdefault('screen', {})
         regs = [r for r in (sc.get('regions') or []) if r.get('id') != rid]
         if len(regs) == len(sc.get('regions') or []):
@@ -1560,6 +1584,42 @@ class MainWindow(QMainWindow):
         self._persist_window()
         self._sync_screen_frames()
         self._toast('桌面上显示区域边框' if on else '已隐藏桌面边框（区域照常监测）')
+
+    def _apply_lock(self, on, persist=True, quiet=False):
+        """锁定/解锁：一处开关管住"所有能改区域几何形状"的入口。
+
+        为什么做全局而不是每个框一个锁：现场只有一个人值班，锁是"我现在不要
+        改它"的意思，不是权限。一个按钮比 N 个锁好找，也不会出现"这块锁了
+        那块没锁"的混乱。
+        """
+        on = bool(on)
+        if getattr(self, 'preview', None) is not None:
+            self.preview.set_locked(on)
+        if getattr(self, 'frames', None) is not None:
+            self.frames.set_locked(on)       # 桌面虚线框
+        if getattr(self, 'panel', None) is not None:
+            self.panel.set_locked(on)         # 侧栏里的框选/添加/重建/删除
+        if getattr(self, 'btn_lock', None) is not None:
+            self.btn_lock.blockSignals(True)
+            self.btn_lock.setChecked(on)
+            self.btn_lock.blockSignals(False)
+            self.btn_lock.setText('已锁定' if on else '锁定')
+            self.btn_lock.setToolTip(
+                '区域已锁定：点一下解锁后才能框选、拖动、缩放或删除'
+                if on else
+                '锁定所有区域的位置与大小：锁定后不能框选、拖动、缩放、删除')
+        self.cfg.setdefault('window', {})['locked'] = on
+        if persist:
+            self._persist_window()
+        if not quiet:
+            self._toast('区域已锁定：位置和大小改不了了' if on
+                        else '已解锁：可以框选、拖动、改大小了')
+
+    def _is_locked(self):
+        try:
+            return bool(self.preview.locked())
+        except Exception:
+            return False
 
     def _on_region_dragged(self, rid, rect):
         """屏幕上的框被拖过：区域坐标改成新的，任务框跟着走。"""
@@ -1972,6 +2032,8 @@ class MainWindow(QMainWindow):
                 kw = (s.get('hint_keyword') or '').strip()
                 if kw:
                     head += '＋文字「%s」' % (kw if len(kw) <= 8 else kw[:7] + '…')
+                if s.get('use_ref'):
+                    head += '＋图片' if (s.get('ref') or '').strip() else '＋图片（待上传）'
                 parts.append('%s D=%ds' % (head, int(s.get('D', 30))))
             else:
                 parts.append('状态 期望%s（按颜色，D=%ds）'

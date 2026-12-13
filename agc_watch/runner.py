@@ -135,6 +135,8 @@ class TaskRunner(object):
                 # 状态文字作为第二通道一起表决，两路任一变了都算状态变化。
                 base=c.get('base'),
                 appear_threshold=float(c.get('appear_threshold', 0.35)),
+                # 第三通道：外观页里勾了"同时与正确状态图片比对"才生效
+                use_ref=bool(c.get('use_ref', False)),
                 hint_keyword=c.get('hint_keyword', ''))
         return TextJudge(
             name=self.name,

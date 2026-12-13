@@ -19,6 +19,12 @@
          两个都没变 -> 正常
      这就是"不能把颜色和状态隔离开判"的落地：它们不再是两条各报各的判据。
 
+     还可以再加**第三个通道：与"正确状态"图片比对**（``use_ref``）。它和 C 用的是
+     同一套算法，但在这里不是独立的判定方式，而是和外观、文字一起表决：
+     三个通道任何一个说"变了"就报，全都没变才放行。它比外观基线严格得多——
+     背景、旁边标题栏、文字位置都要对得上，适合"这块画面本来就该一模一样"的场景。
+     代价是机位/窗口/分辨率一变就得重新上图，所以默认关闭、只做可选。
+
   B. 颜色判别（V4.6 起，保留兼容）
      现场画面里压板状态是"绿色圆点/色块 = 投入，红色 = 退出"，颜色是最稳的特征——
      对拍屏摩尔纹不敏感、单帧即可判定、无需训练。相较之下模板比对怕反光，OCR 怕模糊。
@@ -69,7 +75,8 @@ class StateJudge(object):
                  min_ratio=0.02, ratio_gap=1.5, colors=None, warmup_samples=1,
                  mode=MODE_COLOR, ref='', ref_threshold=0.25, alarm_unknown=True,
                  use_blob=True, base=None, appear_threshold=0.35,
-                 hint_keyword='', hint_fuzzy=0.82, hint_fn=None):
+                 hint_keyword='', hint_fuzzy=0.82, hint_fn=None,
+                 use_ref=False):
         self.name = name
         self.expect = expect if expect in (ST_IN, ST_OUT) else ST_IN
         self.debounce = max(1, int(debounce))
@@ -96,6 +103,12 @@ class StateJudge(object):
         self.hint_hit = None            # True 命中 / False 未命中 / None 未核对
         self.hint_text = ''
         self.appear = None              # 最近一次 diff() 结果
+        # 第三通道（仅 MODE_APPEAR 用）：与"正确状态"图片比对。
+        # 默认关：它比的是整块 ROI，背景/文字位置稍变就红，只在"画面本该一模一样"
+        # 的场景下才划算；开了就必须有图，否则整条状态判据按"未配置"走 fail-safe。
+        self.use_ref = bool(use_ref)
+        self.ref_diff = 0.0             # 与参考图的差异 0~1
+        self.ref_ok = None              # True 在阈值内 / False 超限 / None 没启用
 
         # 判不出状态时要不要报警（V4.9）。默认要。
         # 现场教训：压板退出伴随位置信号丢失时，画面既没有绿也没有红，判据只能给
@@ -145,7 +158,12 @@ class StateJudge(object):
         if self.mode == MODE_REF:
             return self._ref() is not None
         if self.mode == MODE_APPEAR:
-            return bool(self.base)
+            if not self.base:
+                return False
+            # 勾了"同时比对图片"却没图 = 这一路会静默失效，必须当未配置报出来
+            if self.use_ref:
+                return self._ref() is not None
+            return True
         return True
 
     def reset(self):
@@ -199,10 +217,11 @@ class StateJudge(object):
         return (st == self._t_found), text
 
     def _classify_appear(self, roi):
-        """外观基线 + 状态文字，联合表决。
+        """外观基线 + （可选）正确状态图片 + 状态文字，三通道联合表决。
 
         单靠颜色会漏（灰/黄/灭灯都判不出来），单靠文字会漏（糊、栽字、换措辞），
-        两个一起看才稳：任一路说"变了"就报，两路都说"没变"才放行。
+        单靠图片会吵（背景动一下就红）。三个一起看才稳：任一路说"变了"就报，
+        三路都说"没变"才放行；读不出的通道不参与表决，但也不假装正常。
         """
         if roi is None or roi.size == 0 or roi.ndim != 3 or roi.shape[2] < 3:
             return ST_UNKNOWN
@@ -216,32 +235,68 @@ class StateJudge(object):
             return ST_UNKNOWN
         r = appearance.judge(self.base, fp, self.appear_threshold)
         self.appear = r
-        self.sim = 1.0 - r['score']
         self.ratio_g = self.ratio_r = 0.0
+
+        # 第三通道：与"正确状态"图片比对。它比外观基线严格：整块 ROI 的色度、
+        # 绿红占比、结构都要对得上，背景动了、旁边文字挪了都算不一致。
+        ref_bad = False
+        if self.use_ref:
+            ref = self._ref()
+            if ref is None:
+                self.note = ('已勾选"同时与正确状态图片比对"，但图片不存在或读不出来（%s）'
+                             % (self.ref_path or '未上传'))
+                return ST_ABSENT
+            rr = refcmp.compare(roi, ref)
+            if rr is None:
+                self.note = '正确状态图片尺寸异常，比对不了：%s' % self.ref_path
+                return ST_ABSENT
+            self.ref_diff = float(rr['diff'])
+            self.ref_ok = bool(self.ref_diff <= self.ref_threshold)
+            ref_bad = not self.ref_ok
+            self.ratio_g, self.ratio_r = rr['ratio_g'], rr['ratio_r']
+        else:
+            self.ref_diff, self.ref_ok = 0.0, None
 
         hit, htext = self._hint_of(roi)
         self.hint_hit, self.hint_text = hit, htext
 
-        if r['changed']:
+        # 相似度取各通道里最差的一项：任一路"不像"就不该显示成"很像"
+        sim = 1.0 - r['score']
+        if self.use_ref:
+            sim = min(sim, 1.0 - self.ref_diff)
+        self.sim = max(0.0, min(1.0, sim))
+
+        ref_txt = ('图片差异 %.3f（阈值 %.2f，%s）'
+                   % (self.ref_diff, self.ref_threshold,
+                      '超限' if ref_bad else '在限内')) if self.use_ref else ''
+
+        if r['changed'] or ref_bad:
+            head = ('外观%s' % r['note']) if r['changed'] else '外观无明显变化'
+            if ref_txt:
+                head += '；' + ref_txt
             if hit is True:
-                self.note = '外观%s；状态文字也变了（识别到「%s」）—— 双证据' % (
-                    r['note'], htext or self.hint_keyword)
+                self.note = '%s；状态文字也变了（识别到「%s」）—— 多证据' % (
+                    head, htext or self.hint_keyword)
             elif hit is False:
-                self.note = ('外观%s；状态文字没变（识别到「%s」），'
-                             '可能是同色异形，请核对画面' % (r['note'], htext or ''))
+                self.note = ('%s；状态文字没变（识别到「%s」），'
+                             '可能是同色异形，请核对画面' % (head, htext or ''))
             else:
-                self.note = '外观%s；状态文字未核对' % r['note']
+                self.note = '%s；状态文字未核对' % head
             return ST_DIFF
 
         if hit is True:
-            self.note = ('外观没变，但状态文字已变（识别到「%s」）—— 以文字为准'
-                         % (htext or self.hint_keyword))
+            self.note = ('外观%s，但状态文字已变（识别到「%s」）—— 以文字为准'
+                         % ('与图片都正常' if self.use_ref else '没变',
+                            htext or self.hint_keyword))
             return ST_DIFF
 
+        tail = ('；' + ref_txt) if ref_txt else ''
         if hit is False:
-            self.note = '与正常外观一致；状态文字也正常（「%s」）' % (htext or '')
+            self.note = '与正常外观一致；状态文字也正常（「%s」）%s' % (
+                htext or '', tail)
         else:
-            self.note = '与正常外观一致（%s）' % (r['note'] or '外观无明显变化')
+            self.note = '与正常外观一致（%s）%s' % (
+                r['note'] or '外观无明显变化', tail)
         return ST_MATCH
 
     def _classify_color(self, roi):
@@ -366,7 +421,8 @@ class StateJudge(object):
             if state == ST_UNKNOWN:
                 text = '状态无法确认'
             elif state == ST_ABSENT:
-                text = '还没学正常外观'
+                text = ('还没学正常外观' if not self.base
+                        else '图片比对已开启但缺图')
             elif state == ST_WARMUP:
                 text = '初始化'
             elif state == ST_MATCH:
@@ -399,10 +455,13 @@ class StateJudge(object):
             'sim': self.sim,
             'ratio_g': self.ratio_g,
             'ratio_r': self.ratio_r,
-            # 外观模式的证据（界面/日志用）：哪一项变了、文字通道的结果
+            # 外观模式的证据（界面/日志用）：哪一项变了、文字通道与图片通道的结果
             'appear': self.appear,
             'hint_hit': self.hint_hit,
             'hint_text': self.hint_text,
+            'use_ref': self.use_ref,
+            'ref_diff': self.ref_diff,
+            'ref_ok': self.ref_ok,
             'silence': 0.0,
             'countdown': 0.0,
             'detail': detail,

@@ -104,7 +104,10 @@ def default_checks():
         KIND_STATE: {'on': False, 'mode': 'appear', 'expect': '投入', 'D': 30,
                      'ref': '', 'ref_threshold': 0.25,
                      'base': None, 'base_img': '', 'appear_threshold': 0.35,
-                     'hint_keyword': ''},
+                     # use_ref：外观模式下的第三个通道——同时与"正确状态"图片比对。
+                     # 默认关：整块 ROI 比像素，背景一动就红，只在画面本该一模一样的
+                     # 场景下开；开了没图时按"未配置"走 fail-safe，不静默失效。
+                     'use_ref': False, 'hint_keyword': ''},
         KIND_TEXT: {'on': False, 'mode': 'template', 'template': '',
                     'keyword': '', 'threshold': 0.80, 'fuzzy': 0.82},
     }
@@ -662,6 +665,19 @@ def validate(cfg):
                     if base is not None and not isinstance(base, dict):
                         errors.append('任务「%s」的外观基线数据损坏，请重新学习'
                                       % name)
+                    # 外观页里勾了"同时与正确状态图片比对"：阈值沿用 ref_threshold，
+                    # 图缺不报错（运行时按未配置 fail-safe 提示），但阈值必须合法。
+                    if c.get('use_ref'):
+                        thr2 = c.get('ref_threshold', 0.25)
+                        try:
+                            thr2 = float(thr2)
+                        except (TypeError, ValueError):
+                            errors.append('任务「%s」的图片比对阈值不是数字：%s'
+                                          % (name, thr2))
+                        else:
+                            if not (0.02 <= thr2 <= 0.80):
+                                errors.append('任务「%s」的图片比对阈值 %.2f 超出 '
+                                              '0.02~0.80 范围' % (name, thr2))
                 else:
                     thr = c.get('ref_threshold', 0.25)
                     try:

@@ -61,6 +61,7 @@ class ScreenFrame(QWidget):
         self._drag = None
         self._hidden_from_capture = False
         self._running = False
+        self._locked = False
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
                             | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -88,6 +89,27 @@ class ScreenFrame(QWidget):
         if on != self._running:
             self._running = on
             self.update()
+
+    def locked(self):
+        return self._locked
+
+    def set_locked(self, on):
+        """锁定：边框不能再拖、右键菜单也不出，防止值班时误碰挪了区域。
+
+        视觉上从"虚线"变"实线"——虚线在大多数软件里意味着"可拖动"，
+        锁着还画虚线等于骗人去拖。
+        """
+        on = bool(on)
+        if on == self._locked:
+            return
+        self._locked = on
+        self._drag = None
+        self.setCursor(Qt.ArrowCursor if on else Qt.SizeAllCursor)
+        self.setToolTip('区域已锁定：点工具栏「锁定」解锁后才能拖动或改大小'
+                        if on else
+                        '拖动可移动这块监视区域；拖边角可改大小；'
+                        '右键删除或打开该任务的配置')
+        self.update()
 
     def _apply_rect(self):
         g = self._geo
@@ -127,8 +149,9 @@ class ScreenFrame(QWidget):
         p.setPen(QPen(QColor(255, 255, 255, 150), BORDER + 2))
         p.drawRect(r)
         pen = QPen(QColor('#1B5FA8' if self._running else '#8A8F98'),
-                   BORDER, Qt.DashLine)
-        pen.setDashPattern([4, 3])
+                   BORDER, Qt.SolidLine if self._locked else Qt.DashLine)
+        if not self._locked:
+            pen.setDashPattern([4, 3])
         p.setPen(pen)
         p.setBrush(Qt.NoBrush)
         p.drawRect(r)
@@ -151,6 +174,8 @@ class ScreenFrame(QWidget):
         return (False, False, False, False)
 
     def mousePressEvent(self, ev):
+        if self._locked:
+            return                      # 锁定时连右键菜单也不出：删除是误碰的重灾区
         if ev.button() == Qt.RightButton:
             self._context_menu(ev.globalPosition().toPoint())
             return
@@ -162,6 +187,9 @@ class ScreenFrame(QWidget):
         ev.accept()
 
     def mouseMoveEvent(self, ev):
+        if self._locked:
+            self.setCursor(Qt.ArrowCursor)
+            return
         if self._drag is None:
             l, r, t, b = self._hit(ev.position().toPoint())
             if (l and t) or (r and b):
@@ -242,6 +270,12 @@ class ScreenFrames(QObject):
         self._frames = {}
         self._visible = False
         self._running = False
+        self._locked = False
+
+    def set_locked(self, on):
+        self._locked = bool(on)
+        for f in self._frames.values():
+            f.set_locked(self._locked)
 
     def set_visible(self, on):
         self._visible = bool(on)
@@ -272,6 +306,7 @@ class ScreenFrames(QObject):
                 f.removeRequested.connect(self.removeRequested)
                 f.picked.connect(self.picked)
                 f.set_running(self._running)
+                f.set_locked(self._locked)      # 锁定期间新建的框也要锁上
                 self._frames[rid] = f
             else:
                 f.set_rect(rect, screen_geo)

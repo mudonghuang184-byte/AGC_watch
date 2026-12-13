@@ -10,6 +10,8 @@
     双击框内        打开该区域的配置弹窗
     Delete          删除选中区域
     Esc             取消框选待命
+    锁定（工具栏）  以上编辑动作全部停用：不框选、不移动、不缩放、不删除，
+                    画面上会挂一行"区域已锁定"，防止值班时误碰改坏区域
 
 光标规则（V4.2）：平时是普通箭头，只有点了"框选新任务"进入待命态才变十字，
 框完自动退出待命。这样误拖空白处不会凭空多出一个区域，也不会一直顶着十字
@@ -66,6 +68,7 @@ class PreviewWidget(QWidget):
         self._selected = None
         self._armed = False              # 点了"框选新任务"，等一次拖拽
         self._editable = True            # 测试界面里设 False：只看不改
+        self._locked = False             # 锁定位置与大小（防误碰）
 
         self._mode = None                # create / move / resize
         self._active = None
@@ -126,7 +129,7 @@ class PreviewWidget(QWidget):
 
     def set_armed(self, on):
         """进入 / 退出"框选待命"。待命时画十字光标，框完一次自动退出。"""
-        on = bool(on) and self._editable
+        on = bool(on) and self._editable and not self._locked
         if self._armed == on:
             return
         self._armed = on
@@ -143,6 +146,29 @@ class PreviewWidget(QWidget):
         if not self._editable:
             self.set_armed(False)
             self.setCursor(Qt.ArrowCursor)
+
+    def locked(self):
+        return self._locked
+
+    def set_locked(self, on):
+        """锁定：不能再框选 / 移动 / 缩放 / 删除，防止值班时误碰改坏区域。
+
+        和 set_editable 的区别：editable 是"这个窗口只是投影，没有编辑能力"，
+        locked 是"现在先别动，要改就解锁"——锁着的时候画面上不画缩放手柄、
+        光标就是普通箭头，误拖空白处也不会凭空多出一块。
+        """
+        on = bool(on)
+        if on == self._locked:
+            return
+        self._locked = on
+        if on:
+            self.set_armed(False)
+            self._mode = None
+            self._active = None
+            self._corner = None
+            self._drag_hint = ''
+            self.setCursor(Qt.ArrowCursor)
+        self.update()
 
     # ------------------------------------------------------------------
     def _fit_rect(self):
@@ -277,11 +303,25 @@ class PreviewWidget(QWidget):
             p.setPen(QColor('#FFFFFF'))
             p.drawText(tag, Qt.AlignCenter, text)
 
-            if sel:
+            if sel and not self._locked:
                 for box in self._handles(roi['rect']).values():
                     p.setPen(QPen(QColor('#1B5FA8'), 1.5))
                     p.setBrush(QBrush(QColor('#FFFFFF')))
                     p.drawRoundedRect(box, 1.5, 1.5)
+
+        # 锁定提示：不说清楚的话，现场只会觉得"框拖不动，软件卡了"
+        if self._locked and self._img is not None:
+            p.setFont(QFont(self.font().family(), 8))
+            fm = p.fontMetrics()
+            text = '区域已锁定 · 点工具栏「锁定」解锁'
+            tw = fm.horizontalAdvance(text) + 12
+            if tw < self.width() - 20:
+                box = QRectF(self.width() - tw - 10, self._img_rect.top() + 6, tw, 18)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(20, 22, 26, 190))
+                p.drawRoundedRect(box, 4, 4)
+                p.setPen(QColor('#E8B04B'))
+                p.drawText(box, Qt.AlignCenter, text)
 
         # 正在绘制的框
         if self._mode == 'create' and self._tmp:
@@ -327,7 +367,8 @@ class PreviewWidget(QWidget):
     # ------------------------------------------------------------------
     def mousePressEvent(self, ev):
         self.setFocus(Qt.MouseFocusReason)
-        if ev.button() != Qt.LeftButton or self._img is None or not self._editable:
+        if ev.button() != Qt.LeftButton or self._img is None or not self._editable \
+                or self._locked:
             return
         pos = ev.position()
         kind, name, corner = self._hit(pos)
@@ -363,6 +404,10 @@ class PreviewWidget(QWidget):
     def mouseMoveEvent(self, ev):
         pos = ev.position()
         if self._mode is None:
+            if self._locked:
+                # 锁定时连"可拖"光标都不给：光标就是承诺，画了手指就能拖
+                self.setCursor(Qt.ArrowCursor)
+                return
             if not self._editable:
                 return
             if self._armed:
@@ -488,7 +533,7 @@ class PreviewWidget(QWidget):
         self.update()
 
     def mouseDoubleClickEvent(self, ev):
-        if ev.button() != Qt.LeftButton or not self._editable:
+        if ev.button() != Qt.LeftButton or not self._editable or self._locked:
             return
         kind, name, _ = self._hit(ev.position())
         if kind in ('move', 'resize') and name:
@@ -501,13 +546,14 @@ class PreviewWidget(QWidget):
         if key == Qt.Key_Escape and self._armed:
             self.set_armed(False)
             return
-        if key in (Qt.Key_Delete, Qt.Key_Backspace) and self._selected and self._editable:
+        if key in (Qt.Key_Delete, Qt.Key_Backspace) and self._selected \
+                and self._editable and not self._locked:
             self.roiDeleted.emit(self._selected)
             return
 
         steps = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0),
                  Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}
-        if key in steps and self._selected and self._editable:
+        if key in steps and self._selected and self._editable and not self._locked:
             rect = next((list(r['rect']) for r in self._rois
                          if r['name'] == self._selected), None)
             if rect is None:
