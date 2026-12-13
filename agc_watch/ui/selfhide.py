@@ -25,7 +25,10 @@ AGC 上位机和本程序常常跑在同一台机器、同一块屏上（现场�
 1. **只在监测中隐身**（start 打开、stop 关掉）。否则用系统截图工具截本程序时，
    截出来是一块"洞"，用户会以为软件坏了。
 2. 隐身是按 **HWND** 生效的：窗口重建（改 windowFlags、切全屏、弹窗新开）会拿到
-   新句柄，所以要定时巡检补齐——1.2 秒一轮，设过的按句柄跳过，开销可以忽略。
+   新句柄，所以要补齐——**新窗口一 show 就立刻设**（QEvent.Show 事件过滤器），
+   另留 0.6 秒一轮的巡检兜底（有些窗口不经过 Show，例如被系统重建的）。
+   早先只有 1.2 秒巡检，现场看到的就是"打开设置弹窗时监控画面干扰 1 秒左右"：
+   从弹窗出现到下一轮巡检之间，它老老实实被截进了画面。
 3. 桌面虚线框（ScreenFrame）自己就设了这个亲和性，巡检时必须**跳过**它：
    停掉监测时如果把它一起恢复，拖动边框就会出现在抓屏画面里，帧差会把
    "我在拖框"当成"画面在动"，卡死反而报不出来。
@@ -34,7 +37,7 @@ AGC 上位机和本程序常常跑在同一台机器、同一块屏上（现场�
 import ctypes
 import sys
 
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QEvent, QObject, QTimer, Qt
 
 WDA_NONE = 0x00000000
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -80,12 +83,12 @@ def _is_frame(widget):
 class SelfHider(QObject):
     """监测期间让本进程的所有顶层窗口对截屏隐身。"""
 
-    def __init__(self, parent=None, interval_ms=1200):
+    def __init__(self, parent=None, interval_ms=600):
         super(SelfHider, self).__init__(parent)
         self._applied = set()       # 已经设成隐身的 hwnd
         self._ok = False
         self._timer = QTimer(self)
-        self._timer.setInterval(max(300, int(interval_ms)))
+        self._timer.setInterval(max(200, int(interval_ms)))
         self._timer.timeout.connect(self._sweep)
 
     # ------------------------------------------------------------------
@@ -94,6 +97,9 @@ class SelfHider(QObject):
         if _user32 is None:
             return False
         self._ok = False
+        app = _app()
+        if app is not None:
+            app.installEventFilter(self)
         self._sweep()
         self._timer.start()
         return self._ok
@@ -101,6 +107,9 @@ class SelfHider(QObject):
     def stop(self):
         """撤销隐身。不调用它会留下"截图里缺一块"的怪现象。"""
         self._timer.stop()
+        app = _app()
+        if app is not None:
+            app.removeEventFilter(self)
         for hwnd in list(self._applied):
             set_affinity(hwnd, False)
         self._applied.clear()
@@ -111,17 +120,48 @@ class SelfHider(QObject):
         return self._timer.isActive()
 
     # ------------------------------------------------------------------
-    def _sweep(self):
-        from PySide6.QtWidgets import QApplication
-        for w in QApplication.topLevelWidgets():
+    def eventFilter(self, obj, ev):
+        """新窗口一 show 就立刻隐身，不等巡检。
+
+        现场反馈"打开参数设置这类弹窗时，监控画面会干扰 1 秒左右"——那 1 秒
+        就是从弹窗 show 到下一轮巡检之间的空窗，窗口被结结实实截进了画面。
+        这里在 Show 事件里直接设，空窗缩到一帧以内。
+        """
+        if ev.type() == QEvent.Show and self.active:
             try:
-                if not w.isVisible() or _is_frame(w):
-                    continue
-                hwnd = int(w.winId())
+                from PySide6.QtWidgets import QWidget
+                if isinstance(obj, QWidget):
+                    self._harden(obj)
             except Exception:
-                continue
-            if not hwnd or hwnd in self._applied:
-                continue
-            if set_affinity(hwnd, True):
-                self._applied.add(hwnd)
-                self._ok = True
+                pass
+        return False            # 不拦截，正常派发
+
+    def _harden(self, w):
+        """给一个刚出现的窗口补设隐身。窗口已销毁时静默跳过。"""
+        try:
+            if not w.isVisible() or _is_frame(w):
+                return
+            if not (w.windowFlags() & Qt.Window):
+                return
+            hwnd = int(w.winId())
+        except Exception:
+            return
+        if not hwnd or hwnd in self._applied:
+            return
+        if set_affinity(hwnd, True):
+            self._applied.add(hwnd)
+            self._ok = True
+
+    def _sweep(self):
+        for w in _top_level_widgets():
+            self._harden(w)
+
+
+def _app():
+    from PySide6.QtWidgets import QApplication
+    return QApplication.instance()
+
+
+def _top_level_widgets():
+    app = _app()
+    return app.topLevelWidgets() if app is not None else []

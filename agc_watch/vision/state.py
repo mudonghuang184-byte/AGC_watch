@@ -30,6 +30,7 @@ import os
 import numpy as np
 
 from . import refcmp
+from . import blob
 
 ST_WARMUP = 'warmup'
 ST_IN = '投入'
@@ -55,7 +56,8 @@ class StateJudge(object):
 
     def __init__(self, name='state', expect='投入', debounce=2,
                  min_ratio=0.02, ratio_gap=1.5, colors=None, warmup_samples=1,
-                 mode=MODE_COLOR, ref='', ref_threshold=0.25, alarm_unknown=True):
+                 mode=MODE_COLOR, ref='', ref_threshold=0.25, alarm_unknown=True,
+                 use_blob=True):
         self.name = name
         self.expect = expect if expect in (ST_IN, ST_OUT) else ST_IN
         self.debounce = max(1, int(debounce))
@@ -63,6 +65,9 @@ class StateJudge(object):
         self.ratio_gap = float(ratio_gap)
         self.colors = colors or {}
         self.warmup_samples = int(warmup_samples)
+        # 色块目标检测（vision/blob.py）。默认开：现场框选很难刚好只框住压板，
+        # 直接数整块 ROI 的绿红像素会被旁边告警条的红字带偏。
+        self.use_blob = bool(use_blob)
 
         # 判不出状态时要不要报警（V4.9）。默认要。
         # 现场教训：压板退出伴随位置信号丢失时，画面既没有绿也没有红，判据只能给
@@ -129,6 +134,37 @@ class StateJudge(object):
             return ST_UNKNOWN
         g_ratio, r_ratio = color_ratios(roi)
         self.ratio_g, self.ratio_r = g_ratio, r_ratio
+
+        # 先按"目标"判（vision/blob.py）：找压板样色块，比目标大小而不是像素占比。
+        # 现场框选很难每次都框得刚好——框大一圈就会带进告警条红字、绿色标题栏，
+        # 占比被无关像素拉偏，压板退出了却报"投入"。按目标比就没这个问题。
+        if self.use_blob:
+            gb = blob.best(roi, blob.GREEN)
+            rb = blob.best(roi, blob.RED)
+            # 门槛：绝对像素下限（压板圆点至少几十像素）与用户 min_ratio 的
+            # 四分之一取大。用四分之一而不是全值，是因为 min_ratio 的本意是
+            # "整块 ROI 里至少这么多是这颜色"，而块法问的是"有没有一个目标"。
+            floor = max(float(blob.MIN_AREA_PX),
+                        self.min_ratio * 0.25 * float(roi.shape[0] * roi.shape[1]))
+            if gb is not None and gb['area'] < floor:
+                gb = None
+            if rb is not None and rb['area'] < floor:
+                rb = None
+            if gb is not None or rb is not None:
+                ga = gb['area'] if gb else 0
+                ra = rb['area'] if rb else 0
+                if ga >= ra * self.ratio_gap:
+                    self.note = '检出%s' % blob.describe(gb)
+                    return ST_IN
+                if ra >= ga * self.ratio_gap:
+                    self.note = '检出%s' % blob.describe(rb)
+                    return ST_OUT
+                self.note = ('绿/红目标大小接近（%d / %d 像素），按不确定处理'
+                             % (ga, ra))
+                return ST_UNKNOWN
+
+        # 回落到整块占比法：ROI 里没有成形的色块（纯色块、渐变、极暗）时，
+        # 目标检测无能为力，占比仍然是能给出结论的那一层。
         if g_ratio < self.min_ratio and r_ratio < self.min_ratio:
             return ST_UNKNOWN
         if g_ratio >= r_ratio * self.ratio_gap:

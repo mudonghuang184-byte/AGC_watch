@@ -340,6 +340,14 @@ class TaskDialog(QDialog):
         self.sp_gs_d.setSuffix(' 秒')
         self.sp_gs_d.setToolTip('异常状态要持续这么久才认账，防单帧闪烁。')
         form.addRow('判定时长 D', self.sp_gs_d)
+
+        self.ck_blob = QCheckBox('按色块目标判断（推荐）')
+        self.ck_blob.setToolTip(
+            '在框内找"压板样"的实心色块，按目标大小判投入/退出。\n'
+            '关掉则退回整块 ROI 的绿/红像素占比。\n'
+            '框大了一圈、边上带进告警条红字或绿色标题栏时，差别很明显：'
+            '占比会被无关像素带偏，按目标比不会。')
+        form.addRow('目标检测', self.ck_blob)
         lay.addLayout(form)
 
         self.stack_state = QStackedWidget()
@@ -350,7 +358,7 @@ class TaskDialog(QDialog):
                             '并按警告提示一次。'))
         lay.addStretch(1)
         self._wire(self.g_state, [self.cmb_state_mode, self.sp_gs_d,
-                                  self.stack_state])
+                                  self.ck_blob, self.stack_state])
         return w
 
     def _page_state_color(self):
@@ -828,6 +836,7 @@ class TaskDialog(QDialog):
         s = t['checks'][KIND_STATE]
         self.g_state.setChecked(bool(s.get('on')))
         self.cmb_expect.setCurrentIndex(0 if s.get('expect', '投入') == '投入' else 1)
+        self.ck_blob.setChecked(bool(s.get('use_blob', True)))
         self.sp_gs_d.setValue(int(s.get('D', 30)))
         smode = self.cmb_state_mode.findData(s.get('mode', 'color'))
         self.cmb_state_mode.setCurrentIndex(max(0, smode))
@@ -894,6 +903,7 @@ class TaskDialog(QDialog):
         c[KIND_STATE].update({'on': self.g_state.isChecked(),
                               'mode': self.cmb_state_mode.currentData() or 'color',
                               'expect': self.cmb_expect.currentText(),
+                              'use_blob': self.ck_blob.isChecked(),
                               'D': int(self.sp_gs_d.value()),
                               'ref': self.ed_ref.text().strip(),
                               'ref_threshold': round(self.sl_ref.value() / 100.0, 2)})

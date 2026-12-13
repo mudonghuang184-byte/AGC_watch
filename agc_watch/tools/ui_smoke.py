@@ -3,7 +3,7 @@
 
     python -m agc_watch.tools.ui_smoke
 
-做三十一件事（编号与下面的 [n] 输出对应）：
+做三十二件事（编号与下面的 [n] 输出对应）：
 1. 建主窗口（多判据区域），注入判定结果后截图；
 2. 模拟拖拽新建区域 + 改名；
 3. 光标与"框选待命"：平时箭头，点按钮才十字，Esc 可退出；
@@ -35,7 +35,9 @@
 28. 底部三栏与画面之间可拖动（分隔器不是钉死的高度）。
 29. 两套任务隔离：USB/视频一套、桌面一套，切换不互相覆盖，日志行标模式；
 30. 桌面虚线框：中间挖空可穿透、拖边框挪位、拖角改大小、越界被夹住；
-31. 删任务连带删区域（框收掉、任务不复活）＋ 抓屏隐身（运行设上、停止撤掉）。
+31. 删任务连带删区域（框收掉、任务不复活）＋ 抓屏隐身（运行设上、停止撤掉）；
+32. 视频类模式没开始时点「框选新任务」能自己取一帧画面并自动进待命
+    （现场"点框选一直打不开"的回归）；
 
 注意：不要设 QT_QPA_PLATFORM=offscreen。离屏插件没有字体库，
 中文会全部渲染成方块，看起来像"界面坏了"，其实是测试环境问题。
@@ -1543,6 +1545,56 @@ def main():
              '是' if alive == ['r2'] else '否', aff_on, aff_off,
              'PASS' if ok_del31 else 'FAIL'))
 
+    # 32) 视频类模式"先看到画面、再框选任务"：
+    #     现场反馈 USB / 视频文件 / 网络流下"点框选新任务一直打不开"——因为
+    #     以前只有跑起来才有画面，没画面就被拦下。现在点框选会自己去取一帧，
+    #     取到后自动进待命，用户不用先点"开始监测"绕一圈。
+    old_src32 = json.loads(json.dumps(win.cfg.get('source') or {}))
+    try:
+        win.stop()
+    except Exception:
+        pass
+    app.processEvents()
+    win.cfg['source'] = {'type': 'replay',
+                         'replay': {'path': VIDEO, 'speed': 1.0}}
+    win._last_qimage = None
+    win.preview.clear()
+    win._hint_add()                     # 没画面 -> 自动取帧 -> 自动待命
+    t0 = time.time()
+    while time.time() - t0 < 15 and win._last_qimage is None:
+        app.processEvents()
+        time.sleep(0.02)
+    for _ in range(40):                 # 等 grabbed 回来把待命态设上
+        app.processEvents()
+        time.sleep(0.01)
+    got_frame32 = win._last_qimage is not None
+    armed32 = win.preview.armed()
+    # 框完要真的走到"打开任务弹窗"这一步。这里把开弹窗换成记录器：
+    # 真去 exec() 会模态阻塞，自动化就停在这里了。
+    opened32 = []
+    orig_open32 = win._open_task_dialog
+    win._open_task_dialog = lambda tid, is_new=False: opened32.append(tid)
+    cnt32 = len(win.cfg['tasks'])
+    try:
+        win.preview.roiCreated.emit([0.08, 0.08, 0.25, 0.2])
+        app.processEvents()
+    finally:
+        win._open_task_dialog = orig_open32
+    tid32 = opened32[0] if opened32 else None
+    dlg32 = bool(tid32) and win._task(tid32) is not None
+    undo32 = len(win.cfg['tasks']) == cnt32 + 1
+    if tid32:                       # 冒烟里别留这块临时任务
+        win.cfg['tasks'] = [x for x in win.cfg['tasks']
+                            if x.get('id') != tid32]
+        win.refresh_tasks()
+    win.cfg['source'] = old_src32
+    win._refresh_capture_panel()
+    ok_prefetch = (got_frame32 and armed32 and dlg32 and undo32)
+    print('[32] 先看画面再框选：取到画面=%s 自动待命=%s 新建任务=%s 可撤销=%s  %s'
+          % ('是' if got_frame32 else '否', '是' if armed32 else '否',
+             '是' if dlg32 else '否', '是' if undo32 else '否',
+             'PASS' if ok_prefetch else 'FAIL'))
+
     # 收尾：把还在跑的线程停干净再退出。
     # 不这么做的话，进程退出时 Qt 会报 "QThread: Destroyed while thread is still
     # running" 并以 0xC0000409 硬退——stdout 缓冲区还没 flush，前面打印的结果
@@ -1570,7 +1622,7 @@ def main():
           and ok_tb_freeze and ok_window and ok_small_ocr
           and ok_screen_src and ok_evidence and ok_pending
           and ok_canvas and ok_panel and ok_split and ok_iso and ok_frame
-          and ok_del31
+          and ok_del31 and ok_prefetch
           and log_ok and hint_ok
           and red >= 1 and (bool(serious) or not os.path.exists(VIDEO)))
     print('总体：%s' % ('通过' if ok else '失败'))

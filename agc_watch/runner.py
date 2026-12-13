@@ -129,7 +129,8 @@ class TaskRunner(object):
                 colors=c.get('colors'),
                 mode=c.get('mode', 'color'),
                 ref=c.get('ref', ''),
-                ref_threshold=float(c.get('ref_threshold', 0.25)))
+                ref_threshold=float(c.get('ref_threshold', 0.25)),
+                use_blob=bool(c.get('use_blob', True)))
         return TextJudge(
             name=self.name,
             mode=c.get('mode', 'template'),

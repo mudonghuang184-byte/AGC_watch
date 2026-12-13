@@ -42,6 +42,7 @@ from . import (CHECK_SHORT, KIND_COLORS, KIND_LABELS, LEVEL_STYLE, QSS,
 from .alarm_dialog import AlarmDialog
 from .icon import app_icon, tray_icon
 from .imaging import AspectBox
+from .prefetch import FramePrefetch, supports as can_prefetch
 from .preview import PreviewWidget
 from .region_wall import RegionWall
 from .screen_frame import ScreenFrames
@@ -52,7 +53,7 @@ from .side_panel import SidePanel
 from .task_dialog import TaskDialog
 from .task_row import TaskRow
 from .test_dialog import TestDialog
-from .worker import MonitorWorker
+from .worker import MonitorWorker, to_qimage
 from .zoom_wall import ZoomWall
 
 # 日志表列。模式不单独占一列：这一栏只有 300 多像素宽，多一列就会把
@@ -116,6 +117,12 @@ class MainWindow(QMainWindow):
         self.hider = SelfHider(self)
         self._hide_warned = False
 
+        # 还没开始监测时先抓一帧显示：框选任务必须"先看到画面"才拖得出框
+        # （见 prefetch.py 的说明）。只在 USB / 视频文件 / 网络流三种模式用。
+        self._prefetch = FramePrefetch(self)
+        self._prefetch.grabbed.connect(self._on_prefetch)
+        self._arm_after_prefetch = False   # 预取到画面后自动进"框选待命"
+
         self._build_ui()
         self._build_tray()
         self._ready = True
@@ -130,6 +137,9 @@ class MainWindow(QMainWindow):
         self._refresh_capture_panel()
         # 分隔器的初值要等 QSS 生效、布局跑完一遍才算得准，推到第一拍再定。
         QTimer.singleShot(0, self._apply_metrics)
+        # 视频类采集方式一进界面就先抓一帧：先看到画面，才谈得上框选任务。
+        # 推迟一拍是为了避开窗口还没显示时去开摄像头（有些驱动会直接失败）。
+        QTimer.singleShot(600, self._auto_preview)
 
     # ------------------------------------------------------------------
     def _make_store(self):
@@ -1243,16 +1253,63 @@ class MainWindow(QMainWindow):
             self.preview.set_selected(self.selected)
             self.preview.setFocus()
 
+    # ------------------------------------------------------------------
+    # 未开始监测时的"先看画面"
+    # ------------------------------------------------------------------
+    def _auto_preview(self, force=False):
+        """视频类三种采集方式：没在跑也先抓一帧显示出来。
+
+        返回是否真的发起了一次取帧。为什么必须有这一步见 prefetch.py 开头：
+        框选任务发生在"还没开始"的时候，没有画面就拖不出框，现场看到的就是
+        "点框选新任务一直打不开"。
+        """
+        if self.worker is not None and self.worker.isRunning():
+            return False
+        if not can_prefetch(self.cfg):
+            return False
+        if self._last_qimage is not None and not force:
+            return False
+        if self._prefetch.busy:
+            return False
+        if not self._prefetch.grab(self.cfg):
+            return False
+        self.preview.set_idle_text('正在取画面…')
+        return True
+
+    def _on_prefetch(self, frame, err):
+        if frame is not None:
+            self.on_frame(to_qimage(frame))
+            if self._arm_after_prefetch:
+                self._arm_after_prefetch = False
+                self.preview.setFocus()
+                self.preview.set_armed(True)
+                self._toast('画面已就绪：在画面上拖出要监测的区域（Esc 取消）')
+            else:
+                self._toast('画面已就绪，可以「框选新任务」了')
+            return
+        self._arm_after_prefetch = False
+        if err:
+            self._toast(err)
+        if self._last_qimage is None:
+            self.preview.set_idle_text('还没有画面 · 检查采集设置，或点「开始监测」')
+
     def _hint_add(self):
         """点击后进入"框选待命"：光标变十字，框完一块自动退出。
 
         没有画面时不让进待命——十字光标画不出框，用户会以为软件卡住了。
+        但"没有画面"在 USB / 视频文件 / 网络流三种模式下现在会自动去取一帧
+        （取到就自动进待命），不再要求用户先点"开始监测"绕一圈。
         """
         if self.preview.armed():
             self.preview.set_armed(False)
             return
         if self._last_qimage is None:
-            self._toast('还没有画面可框：先点「开始监测」采一路画面')
+            # 已经在取：只提示，等 grabbed 回来会自动进待命
+            if self._auto_preview():
+                self._arm_after_prefetch = True
+                self._toast('正在从采集源取画面，取到就可以直接拖框…')
+            else:
+                self._toast('还没有画面可框：先点「开始监测」采一路画面')
             return
         self.preview.set_armed(True)
         self.preview.setFocus()
@@ -1613,6 +1670,12 @@ class MainWindow(QMainWindow):
                                     '当前模式下的任务都已停用。'
                                     '请至少启用一个任务再开始监测。')
             return
+
+        # 预取线程必须退干净再去开设备：Windows 上摄像头是独占的，
+        # 两边同时开，后来的一定拿到"设备被占用"。
+        self._arm_after_prefetch = False
+        self._prefetch.cancel()
+        self._prefetch.wait_idle(2.5)
 
         src_cfg = self.cfg.get('source') or {}
         replay = None
@@ -2595,6 +2658,9 @@ class MainWindow(QMainWindow):
                 self.stop()
             # USB ↔ 桌面：两套任务的坐标系不同，切换就把清单整套换掉
             self._switch_scope('采集来源已更换，点「开始监测」重新开始')
+            # 换成视频类来源后先把画面显示出来：否则又回到"必须先点开始"那一步，
+            # 而换完来源最想做的事恰恰是"框一块新区域"。
+            QTimer.singleShot(200, lambda: self._auto_preview(force=True))
         else:
             new_smode = ((self.cfg.get('source') or {}).get('screen') or {}).get('mode')
             if old_smode != new_smode and 'window' in (old_smode, new_smode):
