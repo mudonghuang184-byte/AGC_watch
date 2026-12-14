@@ -131,19 +131,21 @@ def make_task(tid, name, rect, checks=None, cooldown=300, enabled=True,
     return t
 
 
-DEFAULT_TASKS = [
-    make_task('t1', '时钟秒位', [0.780, 0.060, 0.190, 0.070],
-              {KIND_FREEZE: {'on': True, 'D': 121}}, scope=SCOPE_VIDEO),
-    make_task('t2', 'AGC压板', [0.274, 0.140, 0.070, 0.038],
-              {KIND_STATE: {'on': True, 'expect': '投入', 'D': 30}},
-              scope=SCOPE_VIDEO),
-    make_task('t3', '远方压板', [0.360, 0.140, 0.075, 0.038],
-              {KIND_STATE: {'on': True, 'expect': '投入', 'D': 30}},
-              scope=SCOPE_VIDEO),
-    make_task('t4', '实时告警条', [0.000, 0.880, 1.000, 0.110],
-              {KIND_TEXT: {'on': True, 'mode': 'ocr', 'keyword': '事故总'}},
-              enabled=False, scope=SCOPE_VIDEO),
-]
+# 出厂默认 **0 个任务**，让使用者自己框一块区域、建一条任务。
+#
+# 这软件是通用工具：分发给其他场站后，对方的 AGC 画面布局、分辨率、窗口位置
+# 都和你这边不一样。预设任何坐标都必然错位——装好一开监测就会误报"数据卡死"
+# 或"状态已变"，第一次接触的人只会得出一个结论：这软件乱报。
+#
+# 开发期用过的示例坐标（只作参考，不进出厂配置）：
+#   时钟秒位    rect [0.780, 0.060, 0.190, 0.070]   freeze  D=121
+#   AGC压板     rect [0.274, 0.140, 0.070, 0.038]   state   expect=投入
+#   远方压板    rect [0.360, 0.140, 0.075, 0.038]   state   expect=投入
+#   实时告警条  rect [0.000, 0.880, 1.000, 0.110]   text    keyword=事故总
+#
+# 测试夹具不要依赖这里：selftest / ui_smoke 各自用 make_task() 造自己的任务，
+# 这样"出厂空任务"和"测试有数据"两件事互不影响。
+DEFAULT_TASKS = []
 
 DEFAULT_CONFIG = {
     'version': CFG_VERSION,
@@ -180,7 +182,8 @@ DEFAULT_CONFIG = {
         # 是否再弹一次窗（弹窗只有一个实例，新内容覆盖旧的）。
         # 关掉它就回到"只报首报，持续期间只在横幅/日志里提示"。
         'repopup': True,
-        'webhook': '', 'webhook_kind': 'wecom', 'cooldown': 300,
+        'webhook': '', 'webhook_kind': 'wecom', 'ntfy_token': '',
+        'cooldown': 300,
     },
     'store': {'dir': 'events', 'save_snapshot': True,
               'log_dir': 'logs', 'keep_days': 30},

@@ -1,12 +1,22 @@
 # -*- coding: utf-8 -*-
 """报警通知通道：弹窗 / 声音 / 托盘由界面实现，这里管"往外发"的部分。
 
-Webhook 支持三种格式，填个地址就能用：
+Webhook 支持四种格式，填个地址就能用：
     wecom    企业微信群机器人   {"msgtype":"text","text":{"content":...}}
     dingtalk 钉钉群机器人       同上
     generic  自定义接口         {"text":..., "level":..., "task":...}
+    ntfy     ntfy 手机推送       POST 到 topic URL，标题/优先级走 HTTP 头
+
+ntfy 两种服务器共用一套代码：
+    公共实例  https://ntfy.sh/<随机topic>          —— 免费、免注册、无 token
+    自建私服  https://你的域名/<topic>              —— 配 token 走 Bearer 认证
+区别只在 URL 和可选的 token，代码不用改。
+
+优先级映射：严重=5（强制响铃）、警告=4、其余=3。手机端按优先级选铃声/震动。
+合规：所有通道都只发 build_text() 拼的文字，截图路径 shot 一律不进 payload。
 
 不发代理：单位内网的 webhook 走本地代理必然失败，所以显式用空 ProxyHandler。
+公网 ntfy.sh 实测直连 ~2s、走本机代理 ~10s，禁代理反而更快，故统一处理。
 发送放在独立线程 + 队列里，网络卡住也不会阻塞判据与界面。
 """
 
@@ -15,6 +25,7 @@ import queue
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -25,11 +36,32 @@ def build_text(event, host='AGC 盯屏守护'):
                event.get('task', '-'), event.get('kind', ''), event.get('text', '')))
 
 
+# ntfy 优先级：数字越大越打扰。5 可绕过静音强制响铃，值班告警要这个。
+_NTFY_PRIORITY = {'严重': 5, '警告': 4, '测试': 3}
+
+
+def _ntfy_payload(event):
+    """把告警事件转成 ntfy 的 JSON body。
+
+    标题/正文都走 JSON（UTF-8），不走 HTTP 头——urllib 的 header 只认
+    latin-1，塞中文会 UnicodeEncodeError 直接抛异常，告警就发不出去了。
+    """
+    level = event.get('level', '报警')
+    return {
+        'topic': '',  # 由 _post_ntfy 从 URL 拆出后填入
+        'title': 'AGC 盯屏守护 · %s · %s' % (level, event.get('task', '-')),
+        'message': build_text(event),
+        'priority': _NTFY_PRIORITY.get(level, 3),
+        'tags': ['rotating_light'] if level == '严重' else ['warning'],
+    }
+
+
 class WebhookChannel(object):
-    def __init__(self, url='', kind='wecom', timeout=6.0):
+    def __init__(self, url='', kind='wecom', timeout=6.0, token=''):
         self.url = (url or '').strip()
         self.kind = kind or 'wecom'
         self.timeout = timeout
+        self.token = (token or '').strip()
         self._q = queue.Queue(maxsize=64)
         self._thread = None
         self._lock = threading.Lock()
@@ -38,9 +70,10 @@ class WebhookChannel(object):
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     # ------------------------------------------------------------------
-    def set_config(self, url, kind):
+    def set_config(self, url, kind, token=''):
         self.url = (url or '').strip()
         self.kind = kind or 'wecom'
+        self.token = (token or '').strip()
 
     def enabled(self):
         return bool(self.url)
@@ -83,6 +116,9 @@ class WebhookChannel(object):
             self._post(event)
 
     def _post(self, event):
+        if self.kind == 'ntfy':
+            self._post_ntfy(event)
+            return
         body = json.dumps(self._payload(event), ensure_ascii=False).encode('utf-8')
         req = urllib.request.Request(
             self.url, data=body, method='POST',
@@ -94,6 +130,47 @@ class WebhookChannel(object):
             self.last_error = ''
         except (urllib.error.URLError, urllib.error.HTTPError, OSError) as exc:
             self.last_error = '%s %s' % (time.strftime('%H:%M:%S'), exc)
+
+    def _post_ntfy(self, event):
+        """ntfy JSON 发布：POST 到服务器根地址，topic 放 body。
+
+        用户填的是完整 topic 地址（如 https://ntfy.sh/abc），这里自动拆成
+        "根地址 + topic"。自建私服开了认证时带 Bearer；公共实例 token 为空
+        就不带，两种服务器共用此方法。
+        """
+        base, topic = _split_ntfy_url(self.url)
+        if not topic:
+            self.last_error = '%s ntfy 地址缺少 topic' % time.strftime('%H:%M:%S')
+            return
+        payload = _ntfy_payload(event)
+        payload['topic'] = topic
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        headers = {'Content-Type': 'application/json; charset=utf-8'}
+        if self.token:
+            headers['Authorization'] = 'Bearer ' + self.token
+        req = urllib.request.Request(base, data=body, method='POST',
+                                     headers=headers)
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                resp.read()
+            self.sent += 1
+            self.last_error = ''
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError,
+                UnicodeError, ValueError) as exc:
+            self.last_error = '%s %s' % (time.strftime('%H:%M:%S'), exc)
+
+
+def _split_ntfy_url(url):
+    """从 'https://host:port/topic' 拆出 (根地址, topic)。
+
+    只取路径第一段当 topic，多余层级忽略；没有路径则 topic 为空（发不出去，
+    由调用方报错）。查索引时 path 里可能带尾部斜杠，统一剥掉。
+    """
+    u = urllib.parse.urlsplit(url.strip())
+    parts = [p for p in u.path.split('/') if p]
+    topic = urllib.parse.unquote(parts[0]) if parts else ''
+    base = urllib.parse.urlunsplit((u.scheme, u.netloc, '/', '', ''))
+    return base, topic
 
 
 class Notifier(object):
@@ -112,7 +189,8 @@ class Notifier(object):
         self.popup = bool(n.get('popup', True))
         self.sound = bool(n.get('sound', True))
         self.tray = bool(n.get('tray', True))
-        self.webhook.set_config(n.get('webhook', ''), n.get('webhook_kind', 'wecom'))
+        self.webhook.set_config(n.get('webhook', ''), n.get('webhook_kind', 'wecom'),
+                                n.get('ntfy_token', ''))
 
     def notify(self, event):
         """只负责"发出去"；界面内的弹窗、声音、托盘由 MainWindow 处理。"""
@@ -124,5 +202,6 @@ class Notifier(object):
         if not self.webhook.enabled():
             return '外部通知未配置'
         err = self.webhook.last_error
-        return '外部通知已发送 %d 条%s' % (self.webhook.sent,
-                                       ('，最近失败：' + err) if err else '')
+        where = 'ntfy' if self.webhook.kind == 'ntfy' else '外部'
+        return '%s通知已发送 %d 条%s' % (where, self.webhook.sent,
+                                     ('，最近失败：' + err) if err else '')

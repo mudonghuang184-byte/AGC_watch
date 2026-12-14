@@ -165,12 +165,18 @@ class MonitorWorker(QThread):
                 return t
         return None
 
-    def _freeze_pair(self, frame, cfg, ev, prev_frame, prev_time):
+    def _freeze_pair(self, frame, cfg, ev, prev_frame, prev_time, cur_time=''):
         """卡死报警：把"上一次采样 / 本次采样"按同一块 ROI 拼成对比图。
 
         为什么不用单张：卡死这件事的结论就是"这两次之间没变"，
         单张静止画面证明不了任何东西；并排摆出来，值班一眼就能核对
         （也能立刻发现是不是框错了区域、画面是不是被挡了）。
+
+        两个角标必须是"相邻两次采样"的时刻（上拍 / 本拍），同一时钟基准。
+        不能用 ev['time']：卡死首报时它被回溯成 trigger_t=最后变化+D，
+        而报警恰在最后变化+D 之后第一拍被发现，两者总落在同一秒——
+        这正是"上次采样和本次采样时间显示一样"的根因。报警成立时刻
+        由日志的 ev['time'] 单独承载，不占对比图的采样角标。
         """
         t = self._task_of(cfg, ev)
         rect = (t or {}).get('rect') or ev.get('rect') or [0, 0, 1, 1]
@@ -178,11 +184,14 @@ class MonitorWorker(QThread):
         prev = roi_mod.crop(prev_frame, rect) if prev_frame is not None else None
         return pairshot.make_pair(prev, cur,
                                   prev_time=prev_time or '',
-                                  cur_time=ev.get('time') or '',
+                                  cur_time=cur_time or ev.get('time') or '',
                                   ratio=ev.get('ratio'))
 
     def _judge(self, monitor, frame, now, cfg):
         res = monitor.step(frame, now)
+        # 本拍采样时刻（墙钟）：对比图的"本次采样"角标与下次的"上次采样"同源，
+        # 这样两侧只差一个采样周期，不会因回溯 trigger_t 而撞成同一秒。
+        stamp = time.strftime('%H:%M:%S')
         for tid, v in res['tasks'].items():
             self._hist.setdefault(tid, deque(maxlen=180)).append(v.get('ratio', 0.0))
         self.tasks_ready.emit({
@@ -202,7 +211,7 @@ class MonitorWorker(QThread):
             tag = ev.get('task') or ev.get('task_id') or 'event'
             if ev.get('kind') == KIND_FREEZE:
                 img = self._freeze_pair(frame, cfg, ev, self._prev_frame,
-                                        self._prev_time)
+                                        self._prev_time, cur_time=stamp)
                 # 对比图不按 rect 再裁一次（它本身就是两块 ROI 拼好的）
                 ev['shot'] = self._save_img(img, tag, cfg)
             else:
@@ -212,7 +221,8 @@ class MonitorWorker(QThread):
             self.event_ready.emit(ev)
         # 本次采样帧留到下一次判定用（卡死对比图的"上一次采样"）
         self._prev_frame = frame.copy() if frame is not None else None
-        self._prev_time = time.strftime('%H:%M:%S')
+        # 与本拍"本次采样"角标用同一个 stamp，保证两侧同一时钟、只差一个采样周期
+        self._prev_time = stamp
         return res
 
     # ------------------------------------------------------------------

@@ -17,6 +17,16 @@ import cv2
 
 from .base import FrameSource, LatestFrame
 
+# FFmpeg 抓流统一选项：TCP 传输（UDP 花屏会被帧差误判成"画面在变"）
+# + 5 秒 socket 超时（连不上快速失败，而不是默认卡满 30 秒像"打不开"）。
+# OpenCV 约定多组选项用 "|" 分隔，stimeout 单位微秒。
+FFMPEG_OPTIONS = 'rtsp_transport;tcp|stimeout;5000000'
+
+
+def apply_ffmpeg_options():
+    """让本进程所有 FFmpeg 抓流统一用 TCP + 超时。供网络流采集与测试连接共用。"""
+    os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = FFMPEG_OPTIONS
+
 
 class CaptureSource(FrameSource):
     kind = 'usb'
@@ -41,11 +51,19 @@ class CaptureSource(FrameSource):
     def _open(self):
         target = self.target
         if isinstance(target, str):
-            # RTSP 走 TCP，避免丢包花屏
-            os.environ.setdefault('OPENCV_FFMPEG_CAPTURE_OPTIONS', 'rtsp_transport;tcp')
-            cap = cv2.VideoCapture(target, cv2.CAP_FFMPEG)
-            if not cap.isOpened():
-                cap = cv2.VideoCapture(target)
+            # RTSP 走 TCP 避免丢包花屏；5 秒 socket 超时，连不上快速失败而非卡 30 秒。
+            apply_ffmpeg_options()
+            # 候选地址：规范化优先，原始写法兜底（少数设备只认原始写法）。
+            for url in getattr(self, '_url_candidates', None) or (target,):
+                cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+                if cap.isOpened():
+                    return cap
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+            # 最后退回默认后端，兼容个别 FFmpeg 后端有问题的环境
+            cap = cv2.VideoCapture(target)
             return cap if cap.isOpened() else None
 
         cap = cv2.VideoCapture(int(target), self.backend if self.backend is not None

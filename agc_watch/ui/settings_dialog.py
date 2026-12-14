@@ -6,7 +6,6 @@
 """
 
 import copy
-import os
 import threading
 import time
 
@@ -20,6 +19,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog,
 
 from ..config import MIN_COOLDOWN
 from ..source import SOURCE_TYPES
+from ..source.stream import VENDOR_TEMPLATES, probe_stream
 
 RESOLUTIONS = [('1280 x 720', (1280, 720)), ('1920 x 1080', (1920, 1080)),
                ('2560 x 1440', (2560, 1440)), ('3840 x 2160', (3840, 2160))]
@@ -261,9 +261,18 @@ class SettingsDialog(QDialog):
         lay.setSpacing(6)
         form = QFormLayout()
         form.setSpacing(8)
+        self.cmb_vendor = QComboBox()
+        for name, tpl, tip in VENDOR_TEMPLATES:
+            self.cmb_vendor.addItem(name, tpl)
+        self.cmb_vendor.setToolTip('选厂商会带入常用地址模板，再把 user/pass/IP 换成实际值')
+        form.addRow('厂商模板', self.cmb_vendor)
         self.ed_stream = QLineEdit()
         self.ed_stream.setPlaceholderText('rtsp://user:pass@192.168.1.64:554/Streaming/Channels/101')
         form.addRow('流地址', self.ed_stream)
+        # 在 ed_stream 建好后再连接，避免 addItem 时首次触发覆盖
+        self.cmb_vendor.currentIndexChanged.connect(self._on_vendor_template)
+        self.lbl_vendor_tip = _hint('')
+        form.addRow('', self.lbl_vendor_tip)
         lay.addLayout(form)
 
         row = QHBoxLayout()
@@ -283,6 +292,18 @@ class SettingsDialog(QDialog):
                             'ROI 仍是 0~1 相对坐标，换分辨率不会失效。'))
         lay.addStretch(1)
         return w
+
+    def _on_vendor_template(self, idx):
+        """选厂商时带入地址模板与提示；不动用户已经手填的地址。"""
+        tpl = self.cmb_vendor.itemData(idx) or ''
+        tip = VENDOR_TEMPLATES[idx][2] if 0 <= idx < len(VENDOR_TEMPLATES) else ''
+        self.lbl_vendor_tip.setText(tip)
+        if not tpl:
+            return
+        current = self.ed_stream.text().strip()
+        # 空、或还是上一个厂商的模板（含占位 user:pass）才覆盖
+        if not current or 'user:pass@' in current:
+            self.ed_stream.setText(tpl)
 
     def _test_stream(self):
         """在后台按当前地址取几帧，回报"能不能用、多大、多快"。
@@ -326,48 +347,8 @@ class SettingsDialog(QDialog):
 
     @staticmethod
     def _probe_stream(url):
-        """取几帧就走。返回 {'ok':bool, 'w','h','fps','n','cost' / 'err'}。"""
-        import cv2
-        os.environ.setdefault('OPENCV_FFMPEG_CAPTURE_OPTIONS', 'rtsp_transport;tcp')
-        t0 = time.time()
-        cap = None
-        try:
-            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
-            if not cap.isOpened():
-                try:
-                    cap.release()
-                except Exception:
-                    pass
-                cap = cv2.VideoCapture(url)
-            if not cap.isOpened():
-                return {'ok': False, 'err': '打不开（地址、账号密码、网络不通，'
-                                            '或对方不是视频流）'}
-            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
-            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-            n = 0
-            deadline = time.time() + 6.0
-            while time.time() < deadline:
-                ok, frame = cap.read()
-                if ok and frame is not None:
-                    n += 1
-                    h, w = frame.shape[:2]
-                    if n >= 3:
-                        break
-                else:
-                    time.sleep(0.05)
-            cost = time.time() - t0
-            if not n:
-                return {'ok': False, 'err': '连上了但取不到画面（%.1f 秒内 0 帧）' % cost}
-            return {'ok': True, 'w': w, 'h': h, 'fps': fps, 'n': n, 'cost': cost}
-        except Exception as exc:
-            return {'ok': False, 'err': str(exc)}
-        finally:
-            if cap is not None:
-                try:
-                    cap.release()
-                except Exception:
-                    pass
+        """取几帧就走。与实际上采集共用 stream.probe_stream，保证所见即所得。"""
+        return probe_stream(url)
 
     def _page_external(self):
         w = QWidget()
@@ -462,14 +443,22 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
         form.setSpacing(8)
         self.ed_hook = QLineEdit()
-        self.ed_hook.setPlaceholderText('群机器人 Webhook 地址，留空则不发外部通知')
+        self.ed_hook.setPlaceholderText(
+            '群机器人地址，或 ntfy 的 https://ntfy.sh/随机topic；留空则不发外部通知')
         form.addRow('Webhook', self.ed_hook)
 
         self.cmb_hook_kind = QComboBox()
         self.cmb_hook_kind.addItem('企业微信群机器人', 'wecom')
         self.cmb_hook_kind.addItem('钉钉群机器人', 'dingtalk')
+        self.cmb_hook_kind.addItem('ntfy 手机推送（免费）', 'ntfy')
         self.cmb_hook_kind.addItem('自定义接口（POST JSON）', 'generic')
+        self.cmb_hook_kind.currentIndexChanged.connect(self._on_hook_kind)
         form.addRow('接口类型', self.cmb_hook_kind)
+
+        self.ed_ntfy_token = QLineEdit()
+        self.ed_ntfy_token.setPlaceholderText(
+            '仅自建 ntfy 私服需要；公共实例 ntfy.sh 留空即可')
+        form.addRow('ntfy 令牌', self.ed_ntfy_token)
 
         self.sp_cooldown = QSpinBox()
         # 下限 1 分钟：10 秒重弹会让值班觉得"弹窗关不掉"，也确实是同一件事
@@ -499,7 +488,8 @@ class SettingsDialog(QDialog):
         self.lbl_hook_state = _hint('')
         row.addWidget(self.lbl_hook_state, 1)
         lay.addLayout(row)
-        lay.addWidget(_hint('企业微信/钉钉群机器人的地址在群设置里添加机器人后获得。'
+        lay.addWidget(_hint('企业微信/钉钉地址在群设置里添加机器人后获得；ntfy 用 '
+                            'https://ntfy.sh/随机topic（手机装 ntfy App 订阅同一个 topic）。'
                             '发送走独立线程、不走本机代理，网络不通不会卡住监测。'))
         lay.addStretch(1)
         return w
@@ -578,18 +568,31 @@ class SettingsDialog(QDialog):
         if path:
             self.ed_logs.setText(path)
 
+    def _on_hook_kind(self):
+        """令牌框只在 ntfy 通道显示，其余通道不打扰。"""
+        is_ntfy = self.cmb_hook_kind.currentData() == 'ntfy'
+        self.ed_ntfy_token.setVisible(is_ntfy)
+        # QFormLayout 里隐藏控件会自动收起对应 label 行，不用手动处理
+
     def _test_webhook(self):
         url = self.ed_hook.text().strip()
         if not url:
-            QMessageBox.information(self, '未填写地址', '请先填入群机器人 Webhook 地址。')
+            QMessageBox.information(self, '未填写地址', '请先填入 Webhook 地址。')
             return
         from ..alarm.notify import WebhookChannel
-        ch = WebhookChannel(url, self.cmb_hook_kind.currentData())
+        kind = self.cmb_hook_kind.currentData()
+        token = self.ed_ntfy_token.text().strip() if kind == 'ntfy' else ''
+        ch = WebhookChannel(url, kind, token=token)
         ok = ch.send({'level': '测试', 'time': time.strftime('%H:%M:%S'),
                       'task': '设置对话框', 'kind': 'test',
                       'text': '这是一条来自 AGC 盯屏守护的测试消息'})
-        self.lbl_hook_state.setText('已提交发送，请到群里确认是否收到'
-                                    if ok else '发送失败：地址为空')
+        if not ok:
+            self.lbl_hook_state.setText('发送失败：地址为空')
+            return
+        if kind == 'ntfy':
+            self.lbl_hook_state.setText('已提交发送，请到手机 ntfy App 确认是否收到')
+        else:
+            self.lbl_hook_state.setText('已提交发送，请到群里确认是否收到')
 
     # ------------------------------------------------------------------
     def _load(self):
@@ -639,8 +642,10 @@ class SettingsDialog(QDialog):
         self.ck_sound.setChecked(bool(n.get('sound', True)))
         self.ck_tray.setChecked(bool(n.get('tray', True)))
         self.ed_hook.setText(n.get('webhook', ''))
+        self.ed_ntfy_token.setText(n.get('ntfy_token', ''))
         hidx = self.cmb_hook_kind.findData(n.get('webhook_kind', 'wecom'))
         self.cmb_hook_kind.setCurrentIndex(hidx if hidx >= 0 else 0)
+        self._on_hook_kind()  # 加载后同步令牌框显隐
         self.sp_cooldown.setValue(int(n.get('cooldown', 300)))
         self.ck_repopup.setChecked(bool(n.get('repopup', True)))
 
@@ -698,6 +703,7 @@ class SettingsDialog(QDialog):
         n['tray'] = self.ck_tray.isChecked()
         n['webhook'] = self.ed_hook.text().strip()
         n['webhook_kind'] = self.cmb_hook_kind.currentData()
+        n['ntfy_token'] = self.ed_ntfy_token.text().strip()
         n['cooldown'] = self.sp_cooldown.value()
         n['repopup'] = self.ck_repopup.isChecked()
 
