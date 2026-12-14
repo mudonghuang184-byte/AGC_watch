@@ -25,8 +25,28 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFrame,
                                QSizePolicy, QSlider, QVBoxLayout, QWidget)
 
 from ..source import SOURCE_TYPES
+from .icon import tool_icon
 
 SOURCE_LABELS = dict(SOURCE_TYPES)
+
+
+def load_window_choices(combo, selected):
+    """刷新只同步已确认的目标，不把列表首项当成用户选择。"""
+    from ..source import winsnap
+    combo.blockSignals(True)
+    combo.clear()
+    idx = -1
+    for item in winsnap.list_windows():
+        combo.addItem('%s（进程 %d，窗口 %d）' %
+                      (item['title'], item['pid'], item['hwnd']), item)
+        if all(item[k] == selected.get(k) for k in ('hwnd', 'pid', 'title')):
+            idx = combo.count() - 1
+    if idx < 0:
+        combo.insertItem(0, '请重新选择目标窗口' if selected.get('hwnd')
+                         else '请选择目标窗口', selected)
+        idx = 0
+    combo.setCurrentIndex(idx)
+    combo.blockSignals(False)
 
 
 def _sec_title(text):
@@ -59,6 +79,7 @@ class SidePanel(QWidget):
     def __init__(self, parent=None):
         super(SidePanel, self).__init__(parent)
         self.setObjectName('sidePanel')
+        self.setAttribute(Qt.WA_StyledBackground)
         self.setMinimumWidth(228)
         self.setMaximumWidth(460)
         self._kind = 'video'
@@ -69,16 +90,17 @@ class SidePanel(QWidget):
     # ------------------------------------------------------------------
     def _build(self):
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 8, 10, 10)
+        outer.setContentsMargins(12, 8, 12, 10)
         outer.setSpacing(6)
 
         head = QHBoxLayout()
         head.setSpacing(4)
-        head.addWidget(_sec_title('设置'))
+        head.addWidget(_sec_title('监测设置'))
         head.addStretch(1)
-        self.btn_collapse = QPushButton('»')
+        self.btn_collapse = QPushButton(tool_icon('panel-right-close'), '')
+        self.btn_collapse.setAccessibleName('收起侧栏')
         self.btn_collapse.setObjectName('flat')
-        self.btn_collapse.setFixedWidth(26)
+        self.btn_collapse.setFixedWidth(32)
         self.btn_collapse.setToolTip('收起侧栏，把宽度让给画面')
         self.btn_collapse.clicked.connect(self.collapse.emit)
         head.addWidget(self.btn_collapse)
@@ -91,13 +113,18 @@ class SidePanel(QWidget):
         body = QWidget()
         self.body_lay = QVBoxLayout(body)
         self.body_lay.setContentsMargins(0, 0, 2, 0)
-        self.body_lay.setSpacing(8)
+        self.body_lay.setSpacing(9)
         scroll.setWidget(body)
+        body.setAutoFillBackground(False)
+        scroll.viewport().setAutoFillBackground(False)
         outer.addWidget(scroll, 1)
 
-        self._build_capture()
-        self._build_view()
-        self._build_task()
+        for build in (self._build_capture, self._build_view, self._build_task):
+            divider = QFrame()
+            divider.setFixedHeight(1)
+            divider.setStyleSheet('background:#DFE6ED;')
+            self.body_lay.addWidget(divider)
+            build()
         self.body_lay.addStretch(1)
 
     # ------------------------------------------------------------------
@@ -299,7 +326,8 @@ class SidePanel(QWidget):
         lay.setSpacing(6)
         lay.addWidget(_sec_title('任务'))
 
-        self.btn_add = QPushButton('框选新任务')
+        self.btn_add = QPushButton(tool_icon('scan'), '框选新任务')
+        self.btn_add.setObjectName('addTask')
         self.btn_add.setToolTip('点一下后鼠标变十字，在画面上拖出要监测的区域；Esc 取消')
         self.btn_add.clicked.connect(self.pickTask.emit)
         lay.addWidget(self.btn_add)
@@ -425,41 +453,11 @@ class SidePanel(QWidget):
             b.setEnabled(not self._locked)
 
     # ------------------------------------------------------------------
-    def reload_windows(self, keep=True):
-        """列一遍当前可见窗口；keep=True 尽量保留原来选中的那一项。
-
-        这里**不发** captureChanged：刷新列表本身不是配置变更，
-        而它在界面同步（load）里也会被调用，发信号会导致"同步一次就重启采集"。
-        """
-        from ..source import winsnap
-        old = self.cmb_scr_window.currentData() or {}
-        old_hwnd = int(old.get('hwnd') or 0)
-        old_title = str(old.get('title') or '')
-        self.cmb_scr_window.blockSignals(True)
-        self.cmb_scr_window.clear()
-        wins = winsnap.list_windows() if winsnap.IS_WINDOWS else []
-        for it in wins:
-            self.cmb_scr_window.addItem('%s' % it['title'], it)
-        if not wins:
-            self.cmb_scr_window.addItem('（没有可选窗口，请改用多块区域）', {})
-        idx = -1
-        for i in range(self.cmb_scr_window.count()):
-            d = self.cmb_scr_window.itemData(i) or {}
-            if old_hwnd and d.get('hwnd') == old_hwnd:
-                idx = i
-                break
-        if idx < 0 and old_title:
-            for i in range(self.cmb_scr_window.count()):
-                d = self.cmb_scr_window.itemData(i) or {}
-                if old_title and old_title in str(d.get('title', '')):
-                    idx = i
-                    break
-        self.cmb_scr_window.setCurrentIndex(max(0, idx))
-        self.cmb_scr_window.blockSignals(False)
+    def reload_windows(self):
+        load_window_choices(self.cmb_scr_window, self._screen)
 
     def _on_refresh_clicked(self):
-        self.reload_windows(keep=True)
-        self.captureChanged.emit()
+        self.reload_windows()
 
     # ------------------------------------------------------------------
     def load(self, cfg):
@@ -478,7 +476,7 @@ class SidePanel(QWidget):
                                       u.get('height', 1080), u.get('fps', 10)))
         elif kind == 'stream':
             url = (src.get('stream') or {}).get('url') or ''
-            self.lbl_video.setText('流：%s' % (url or '未填写地址（去「更多设置…」里填）'))
+            self.lbl_video.setText('网络流：已配置' if url else '网络流：请在「更多设置…」填写地址')
         else:
             # 外部推流没有"本机可选的源"，必须说清看点在哪，否则用户会一直等画面
             self.lbl_video.setText('外部推流：由其它程序调用接口推画面进来，'
@@ -488,6 +486,7 @@ class SidePanel(QWidget):
         self.btn_pick_video.setVisible(kind == 'replay')
 
         sc = src.get('screen') or {}
+        self._screen = sc
         widgets = (self.cmb_scr_mode, self.sp_scr_interval, self.ck_frames)
         for w in widgets:
             w.blockSignals(True)
@@ -500,7 +499,7 @@ class SidePanel(QWidget):
         for w in widgets:
             w.blockSignals(False)
         if self.cmb_scr_mode.currentData() == 'window':
-            self.reload_windows(keep=True)
+            self.reload_windows()
         self.set_context(self.context_kind(cfg))
 
     @staticmethod
@@ -515,8 +514,8 @@ class SidePanel(QWidget):
     # ------------------------------------------------------------------
     def _on_mode_changed(self, *_args):
         mode = self.cmb_scr_mode.currentData() or 'full'
-        if mode == 'window' and self.cmb_scr_window.count() == 0:
-            self.reload_windows(keep=True)
+        if mode == 'window':
+            self.reload_windows()
         # 显隐与文案统一走 set_context，避免"这里改一套、那里改一套"漏掉某组
         self.set_context('desk_' + ('regions' if mode == 'regions' else
                                     'window' if mode == 'window' else 'full'))
@@ -524,10 +523,12 @@ class SidePanel(QWidget):
 
     def capture(self):
         """面板上的采集参数（合并进 cfg['source']['screen']）。"""
-        d = self.cmb_scr_window.currentData() or {}
-        return {'mode': self.cmb_scr_mode.currentData() or 'full',
+        mode = self.cmb_scr_mode.currentData() or 'full'
+        d = (self.cmb_scr_window.currentData() or {}) if mode == 'window' else self._screen
+        return {'mode': mode,
                 'interval': float(self.sp_scr_interval.value()),
                 'hwnd': int(d.get('hwnd') or 0),
+                'pid': int(d.get('pid') or 0),
                 'title': str(d.get('title') or '')}
 
     def zoom_params(self):

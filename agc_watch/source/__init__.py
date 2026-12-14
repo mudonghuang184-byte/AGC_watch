@@ -46,6 +46,7 @@ def create_source(cfg, source_cfg=None):
                             rect=sc.get('rect'),
                             regions=sc.get('regions'),
                             hwnd=int(sc.get('hwnd', 0) or 0),
+                            pid=int(sc.get('pid', 0) or 0),
                             title=sc.get('title', ''))
     if kind == 'stream':
         st = s.get('stream') or {}

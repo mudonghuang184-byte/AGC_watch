@@ -60,6 +60,8 @@ import re
 import threading
 import time
 import unicodedata
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import cv2
 import numpy as np
@@ -78,6 +80,7 @@ _LOCK = threading.RLock()
 # 是全局共用的：判据线程、启动预热、界面里的"检测一次"都可能同时来调。
 # 这里串行化只保住正确性，代价是排队——单次识别 0.2~2 秒，可接受。
 _RUN_LOCK = threading.Lock()
+_ROI_ROUTES = ContextVar('ocr_roi_routes', default=None)
 _NOTE = ''
 
 # 放大策略：按"字的实际高度"而不是"整个 ROI 的高度"决定倍数。
@@ -86,7 +89,7 @@ _NOTE = ''
 # 同样这张图 ×3 放大后相似度 1.00 稳稳命中。这是中文识别率低的头号原因。
 _UPSCALE_MIN_H = 60        # 目标：让字的高度至少到这个数
 _UPSCALE_MAX = 5           # 上限放宽到 5×（14px 字需要 4.3×，3× 不够）
-_LONG_EDGE = 1600          # 再大就缩：大 ROI 每路都变慢，收益却很小
+_LONG_EDGE = 1600          # 只限制额外放大和倾斜搜索，不缩小原图
 _CORE_VARIANT_PIX = 360000  # 超过这个面积只跑核心三路
 _ENOUGH_SCORE = 6.0        # 核心三路已认到这个分就不再跑后续变体
 _MIN_TILT = 3.0            # 倾斜超过这个角度才值得转一次再认
@@ -114,6 +117,7 @@ _OCR_BUDGET_S = 0.8        # 实际生效值在 backend() 里按后端改写
 _RAPID_PARAMS = {
     'Global.use_det': False,
     'Global.use_cls': False,
+    'Global.use_preprocess_img': False,
     'Global.text_score': 0.0,
     'EngineConfig.onnxruntime.intra_op_num_threads': 2,
     'Rec.rec_batch_num': 8,
@@ -121,6 +125,7 @@ _RAPID_PARAMS = {
 # 每批送几行给识别网络。批大一点省往返，但"中途止损"的粒度会变粗：
 # 一批是不可打断的，6 行宽行就要好几秒，预算形同虚设。3 行是折中。
 _RAPID_BATCH = 3
+_REC_HEIGHT = 48           # PP-OCRv6 rec 的固定输入高度；超过就分带，不能交给模型缩小
 
 
 # ----------------------------------------------------------------------
@@ -153,9 +158,12 @@ def _load_winocr():
             engine = None
     if engine is None:
         _NOTE = '系统未安装可用的 OCR 语言包'
+        return None
 
     def _run(img):
-        return _winocr_recognize(engine, img)
+        limit = int(OcrEngine.max_image_dimension or 10000)
+        return _read_tiles(_tiles(img, limit, limit),
+                           lambda tile: _winocr_recognize(engine, tile))
 
     return _run
 
@@ -171,7 +179,6 @@ def _winocr_recognize(engine, img):
     from winrt.windows.graphics.imaging import (BitmapAlphaMode,
                                                 BitmapPixelFormat,
                                                 SoftwareBitmap)
-    from winrt.windows.media.ocr import OcrEngine
     from winrt.windows.storage.streams import DataWriter
 
     if img is None or getattr(img, 'size', 0) == 0:
@@ -179,12 +186,6 @@ def _winocr_recognize(engine, img):
     if img.ndim == 2:
         img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     h, w = img.shape[:2]
-    limit = int(OcrEngine.max_image_dimension or 10000)
-    if max(w, h) > limit:
-        k = float(limit) / max(w, h)
-        img = cv2.resize(img, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA)
-        h, w = img.shape[:2]
-
     bgra = cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
     writer = DataWriter()
     writer.write_bytes(bgra.tobytes())
@@ -197,7 +198,7 @@ def _winocr_recognize(engine, img):
 
     res = asyncio.run(_wait(engine.recognize_async(bitmap)))
     if res is None:
-        return ('', 0.0)
+        raise RuntimeError('Windows OCR 未返回识别结果')
     lines = [getattr(ln, 'text', '') or '' for ln in (res.lines or [])]
     text = '\n'.join(x for x in lines if x.strip())
     try:
@@ -207,43 +208,72 @@ def _winocr_recognize(engine, img):
     return (text, angle)
 
 
-def _shrink_wide(line, max_ratio=32):
-    """把过宽的行等比缩小，控制识别网络的时间步数。
-
-    rec 网络的输入高度固定 48，宽度按原图比例走。所以一行 960×20 的图
-    进去会被拉成 48 高、2300 宽，时间步两百多，一次就要一秒多——
-    整帧截图时一半的时间都花在这种"超长远行"上。
-
-    按 w/h 限一下（默认 32，即 48 高时宽度不超过 1536）能把这部分时间
-    压掉一大半。代价是字变小，所以只在真的超宽时才动，正常的 ROI
-    （472×132 里一行 472×30，比例 16）完全不会触发。
-    """
-    if line is None or getattr(line, 'size', 0) == 0:
-        return line
-    h, w = line.shape[:2]
-    if h < 1 or w / float(h) <= max_ratio:
-        return line
-    k = max_ratio * h / float(w)
-    return cv2.resize(line, (max(16, int(w * k)), max(8, int(h * k))),
-                      interpolation=cv2.INTER_AREA)
+def _tiles(img, height, width):
+    """原像素切片。横向重叠 1/4 接续关键字，纵向重叠 1/2 保留跨带小字。"""
+    h, w = img.shape[:2]
+    for y in range(0, h, max(1, height // 2)):
+        y = min(y, max(0, h - height))
+        for x in range(0, w, max(1, width * 3 // 4)):
+            yield x > 0, img[y:y + height, x:x + width]
+            if x + width >= w:
+                break
+        if y + height >= h:
+            break
 
 
-def _split_lines(bgr, min_gap=3, max_lines=20):
+def _read_tiles(tiles, single, batch=None):
+    """按行拼回识别结果；未完成整幅时只保留阳性证据，不能据此判定恢复。"""
+    start = time.perf_counter()
+    rows, angle, error = [], 0.0, ''
+    size = _RAPID_BATCH if batch else 1
+    tiles = list(tiles)
+    for i in range(0, len(tiles), size):
+        if i and time.perf_counter() - start > _OCR_BUDGET_S:
+            error = error or '识别超时，部分区域未核对'
+            break
+        group = tiles[i:i + size]
+        texts = None
+        if batch:
+            try:
+                texts = batch([img for _, img in group]).txts
+            except Exception:
+                texts = None       # 批量接口失败，逐块调用同一引擎
+        if texts is None or len(texts) != len(group):
+            texts = []
+            for _, img in group:
+                try:
+                    text, angle = single(img)
+                except Exception as exc:
+                    error = str(exc) or type(exc).__name__
+                    text = ''
+                texts.append(text)
+        for (continued, _), text in zip(group, texts):
+            if not continued:
+                rows.append('')
+            if not text:
+                continue
+            # 相邻两块可能重复认到同一段字，按最长重叠合并。
+            prev = rows[-1]
+            n = min(len(prev), len(text))
+            while n and not prev.endswith(text[:n]):
+                n -= 1
+            rows[-1] += text[n:]
+    return '\n'.join(row for row in rows if row), angle, error
+
+
+def _split_lines(bgr, min_gap=3):
     """按水平投影把一块 ROI 切成若干"文字行"。
 
     RapidOCR 走 rec-only（关掉检测网络），一次只认一行；整块多行塞进去
     会被压成一行乱码（实测三行 560px 的图 CER 63.8%）。所以行要自己切。
 
     做法是取"有前景像素的行"，相邻段之间隔够了就断一次：
-        · 阈值用前景占比而不是绝对像素数，深底/浅底都适用；
-        · 太矮的段（低于图高 1/40）当噪点丢掉，避免把一两像素的扫描线
+        · 前景极少的行忽略，宽屏也保留只有几个字的短行；
+        · 太矮的段（不足 6px）当噪点丢掉，避免把一两像素的扫描线
           也当成一行去识别（白花 200ms）；
         · 上下各留 3px 余量：贴边的字被切掉半个会成为另一个字。
 
-    max_lines 是一道硬闸：识别是"每行 200~400ms"的开销，框住半屏切出
-    六十行就会把判据线程占住十几秒，后面的采样周期全被挤掉。
-    现场的正确做法是一块 ROI 只框一行；真的框大了就在这里截断，
-    宁可少认几行也不能让监测停摆。
+    不静默截断行数；由 _read_tiles 按预算止损并标明未完成。
     """
     g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
     h = g.shape[0]
@@ -254,7 +284,7 @@ def _split_lines(bgr, min_gap=3, max_lines=20):
     if np.count_nonzero(b) > b.size * 0.5:      # 亮底深字：把字翻成前景
         b = 255 - b
     rows = (b > 0).sum(axis=1)
-    on = rows > max(1, int(g.shape[1] * 0.005))
+    on = rows > 1
 
     spans, start = [], None
     for i, v in enumerate(on):
@@ -273,14 +303,11 @@ def _split_lines(bgr, min_gap=3, max_lines=20):
         else:
             merged.append((s, e))
 
-    min_h = max(6, h // 40)
     out = []
     for s, e in merged:
-        if e - s < min_h:
+        if e - s < 6:
             continue
         out.append(bgr[max(0, s - 3):min(h, e + 3), :])
-        if len(out) >= max_lines:
-            break
     # 一行都没切出来（纯色/整块连通）就退回整图，别返回空列表让上游崩
     return out or [bgr]
 
@@ -295,14 +322,9 @@ def warm_up():
     name, fn = backend()
     if fn is None:
         return False
-    try:
-        # 预热也是"在用引擎"，和正常识别抢同一个 _RUN_LOCK：
-        # 这 4~5 秒里用户可能已经点了开始监测，判据线程会来调同一个引擎。
-        with _RUN_LOCK:
-            fn(np.full((40, 160, 3), 255, np.uint8))
-    except Exception:
-        return False
-    return True
+    # 预热和正常识别共用 _RUN_LOCK。
+    _, _, err = _safe(fn, np.full((40, 160, 3), 255, np.uint8))
+    return not err
 
 
 def _load_rapidocr():
@@ -338,30 +360,12 @@ def _load_rapidocr():
             return ('', 0.0)
         if img.ndim == 2:
             img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-        lines = _split_lines(img)
-        if not lines:
-            return ('', 0.0)
-        lines = [_shrink_wide(ln) for ln in lines]
-        txts = []
-        t0 = time.perf_counter()
-        for i in range(0, len(lines), _RAPID_BATCH):
-            batch = lines[i:i + _RAPID_BATCH]
-            try:
-                res = engine.recognize_txt(batch)
-                txts.extend(str(t) for t in (getattr(res, 'txts', None) or []) if t)
-            except Exception:
-                # 批量接口是公开方法，但版本间偶有变动；兜一层逐行调用，
-                # 宁可慢一点也不能把整块判成"读不出"。
-                for ln in batch:
-                    try:
-                        one = engine(ln)
-                        txts.extend(str(t) for t in
-                                    (getattr(one, 'txts', None) or []) if t)
-                    except Exception:
-                        continue
-            if time.perf_counter() - t0 > _OCR_BUDGET_S:
-                break
-        return ('\n'.join(txts), 0.0)
+        # rec 总会把输入归一到 48px 高。每块高度不超过 48，宽高比
+        # 不超过 32，归一后只会放大或保持原样，且最长 1536px。
+        tiles = (tile for line in _split_lines(img)
+                 for tile in _tiles(line, _REC_HEIGHT, 32 * min(_REC_HEIGHT, len(line))))
+        return _read_tiles(tiles, lambda im: (engine(im).txts[0], 0.0),
+                           lambda batch: engine.recognize_txt(batch))
 
     _NOTE = _NOTE or 'RapidOCR（PP-OCR 本地模型，离线可用）'
     return _run
@@ -460,23 +464,14 @@ def _prepare(bgr):
     else:
         gray = bgr
 
-    name = _BACKEND
-    if name == 'rapidocr':
-        # 长边太大才收一下：单行超过 1600 宽时 rec 的时间步太多，几乎不涨精度。
-        if max(h, w) > _LONG_EDGE:
-            k = float(_LONG_EDGE) / max(h, w)
-            gray = cv2.resize(gray, (max(1, int(w * k)), max(1, int(h * k))),
-                              interpolation=cv2.INTER_AREA)
+    if _BACKEND == 'rapidocr':
         return gray
 
     # 关键：看字的高度，不看 ROI 高度。64px 的条里 14px 的字必须放到 ~60px。
     th = _text_height(gray)
     scale = min(_UPSCALE_MAX, float(_UPSCALE_MIN_H) / max(1, th)) if th < _UPSCALE_MIN_H else 1.0
-    # 字的高度可以很小，但整图宽度不能无限放大：长告警条 ×5 会到几千像素，
-    # 系统 OCR 上限 10000 且每路变慢，这里按长边兜底。
-    if max(w, h) * scale > _LONG_EDGE:
-        scale = float(_LONG_EDGE) / max(w, h)
-    if abs(scale - 1.0) > 0.01:
+    scale = min(scale, float(_LONG_EDGE) / max(w, h))
+    if scale > 1.01:
         gray = cv2.resize(gray, (max(1, int(w * scale)), max(1, int(h * scale))),
                           interpolation=cv2.INTER_CUBIC)
     # 这里千万不要做 equalizeHist。
@@ -694,20 +689,33 @@ def _safe(fn, img):
         with _RUN_LOCK:
             out = fn(img)
     except Exception as exc:                     # 单路失败不影响其它路
-        return ('', 0.0, str(exc))
+        return ('', 0.0, str(exc) or type(exc).__name__)
+    error = ''
     if isinstance(out, tuple):
         text, angle = (out + (0.0,))[:2]
+        if len(out) > 2:
+            error = out[2]
     else:
         text, angle = out, 0.0
     try:
         angle = float(angle or 0.0)
     except (TypeError, ValueError):
         angle = 0.0
-    return (text or '', angle, '')
+    return (text or '', angle, error)
 
 
 # ----------------------------------------------------------------------
-def recognize_ex(bgr, fast=False, keyword='', fuzzy=0.82):
+@contextmanager
+def share_routes(routes):
+    """仅共享本拍同一输入区域的成功识别原文，任务的打分与状态机各自运行。"""
+    token = _ROI_ROUTES.set(routes)
+    try:
+        yield
+    finally:
+        _ROI_ROUTES.reset(token)
+
+
+def recognize_ex(bgr, fast=False, keyword='', fuzzy=0.82, state_mode=False):
     """识别一块图并返回完整报告（自检窗口与判据都吃这个）。
 
     关键字驱动择优：给了 keyword 时，用"匹配到关键字的程度"而不是"认出多少字"
@@ -716,12 +724,13 @@ def recognize_ex(bgr, fast=False, keyword='', fuzzy=0.82):
 
     返回 dict：
         text / variant / angle / chars / variants / cost_ms / error
+        valid_routes  完整识别成功的路数（含成功读到空白）
         matched  关键字是否命中（给了 keyword 时才有意义）
     """
     name, fn = backend()
     rep = {'text': '', 'variant': '', 'angle': 0.0, 'chars': 0,
            'variants': [], 'cost_ms': 0.0, 'backend': name, 'error': '',
-           'matched': False, 'budget': False}
+           'matched': False, 'budget': False, 'valid_routes': 0}
     if fn is None:
         rep['error'] = '无可用 OCR 后端'
         return rep
@@ -736,7 +745,7 @@ def recognize_ex(bgr, fast=False, keyword='', fuzzy=0.82):
     def rank(text):
         """给一路结果打分：有关键字时看匹配度，否则退回字数评分。"""
         if keyword:
-            hit, sc, _ = match(text, keyword, fuzzy)
+            hit, sc, _ = match(text, keyword, fuzzy, state_mode=state_mode)
             return ((1 if hit else 0), sc, _score(text))
         return (0, _score(text), 0.0)
 
@@ -753,21 +762,32 @@ def recognize_ex(bgr, fast=False, keyword='', fuzzy=0.82):
         rep['budget'] = True
         return True
 
+    routes = _ROI_ROUTES.get()
+
     def consider(vname, img, angle=0.0):
         # 每次真正调 OCR 之前先看预算：单路本身就要 200~800ms，
         # 只在"跑完一路之后再检查"是不够的——那样最坏会多花一整路。
         if time.perf_counter() - t0 > _OCR_BUDGET_S:
             rep['budget'] = True
             return
-        text, a, err = _safe(fn, img)
-        if err and not rep['error']:
+        key = (name, vname, angle)
+        result = routes.get(key) if routes is not None else None
+        if result is None:
+            result = _safe(fn, img)
+            if routes is not None and not result[2]:
+                routes[key] = result
+        text, a, err = result
+        if not err:
+            rep['valid_routes'] += 1
+        elif not rep['error']:
             rep['error'] = err
         r = rank(text)
         rep['variants'].append({'name': vname, 'text': text,
                                 'chars': len(normalize(text)),
                                 'score': round(r[1], 1),
                                 'angle': round(a, 1)})
-        if r > best['rank']:
+        # 识别不完整时仅采信关键字命中，不用残缺文本判定文字变化。
+        if (not err or r[0]) and r > best['rank']:
             best.update(text=text, rank=r, name=vname, angle=a)
 
     # 第一遍：预处理变体。rapidocr 只有 3 路（原图/二值化/反色），
@@ -820,7 +840,8 @@ def recognize_ex(bgr, fast=False, keyword='', fuzzy=0.82):
         cands = []
         if best['text'] and 0.5 <= abs(best['angle']) <= 16.0:
             cands.append(('倾斜纠正%.0f°' % best['angle'], -best['angle']))
-        ang = _estimate_skew(base)
+        # 投影搜索分配对角线大小的方形画布，大图保留正常识别，不做额外搜索。
+        ang = _estimate_skew(base) if max(h, w) <= _LONG_EDGE else 0.0
         if abs(ang) >= _MIN_TILT:
             cands.append(('转正%.0f°' % ang, ang))
         for label, deg in cands:
@@ -832,11 +853,13 @@ def recognize_ex(bgr, fast=False, keyword='', fuzzy=0.82):
                 break
             rot = _rotate(base, deg)
             if rot is not None:
-                consider(label, rot)
+                consider(label, rot, angle=deg)  # 显示标签取整，缓存必须区分真实旋转角度。
                 if ((keyword and best['rank'][0] == 1)
                         or (not keyword and best['rank'][1] >= _ENOUGH_SCORE)):
                     break
 
+    if not rep['valid_routes'] and not rep['error']:
+        rep['error'] = '识别超时，未完成任何一路'
     rep['text'] = best['text']
     rep['variant'] = best['name']
     rep['angle'] = round(best['angle'], 1)
@@ -939,9 +962,15 @@ def normalize(text):
     return _WS.sub('', s).lower()
 
 
+def keyword_labels(keyword):
+    """显示时保留原词大小写，支持全角分隔符。"""
+    return [x.strip() for x in _SPLIT.split(unicodedata.normalize('NFKC', keyword or ''))
+            if x.strip()]
+
+
 def keywords(keyword):
     """关键字支持用 | ， 、 ; 分隔多个，任意一个命中即算。"""
-    return [normalize(x) for x in _SPLIT.split(keyword or '') if normalize(x)]
+    return [normalize(x) for x in keyword_labels(keyword)]
 
 
 def _soft_ratio(a, b):
@@ -962,7 +991,34 @@ def _soft_ratio(a, b):
     return same / float(max(len(a), len(b)))
 
 
-def match(text, keyword, fuzzy=0.82):
+_NEGATIVE = re.compile(r'没有|未|末|无|非|不|没')
+_CONTEXT = re.compile(r'(?:出现|发生|检测到|发现|存在)?[:：]?')
+
+
+def _state_segments(lines, word, fuzzy):
+    """只过滤状态佐证里的否定语境，保留同一行其它位置的独立命中。"""
+    negative = _NEGATIVE.match(word)
+    n = len(word)
+    for line in lines:
+        if negative:
+            # 用户明确监测“未闭锁”时，模糊容错不能把“已闭锁”当成它。
+            for hit in re.finditer(negative.group(), line):
+                yield line[hit.start():hit.start() + n]
+            continue
+        first, *tails = _NEGATIVE.split(line)
+        yield first
+        for tail in tails:
+            # 连同可能被形近字容错重新命中的窗口一起排除。
+            for start in (0, _CONTEXT.match(tail).end()):
+                seg = tail[start:start + n]
+                if (_same_chars(word, seg) >= (n - 1 if n >= 5 else n)
+                        or _pair_ratio(word, seg) >= fuzzy):
+                    tail = tail[start + n:]
+                    break
+            yield tail
+
+
+def match(text, keyword, fuzzy=0.82, state_mode=False):
     """在识别文本里找关键字。
 
     返回 (命中?, 最高相似度, 证据片段)。
@@ -985,12 +1041,10 @@ def match(text, keyword, fuzzy=0.82):
     snippet = ''
     strong = False
     for w in words:
-        if w in norm:
-            for ln in lines or [norm]:
-                if w in ln:
-                    return (True, 1.0, ln[:60])
-            return (True, 1.0, norm[:60])
-        for ln in lines or [norm]:
+        candidates = _state_segments(lines, w, fuzzy) if state_mode else lines
+        for ln in candidates:
+            if w in ln:
+                return (True, 1.0, ln[:60])
             r, seg, same = _best_window(w, ln)
             need = len(w) - 1 if len(w) >= 5 else len(w)
             near = same >= need
@@ -999,6 +1053,8 @@ def match(text, keyword, fuzzy=0.82):
                 strong = True
             if r > best:
                 best, snippet = r, (seg or '')[:60]
+        if not state_mode and w in norm:
+            return (True, 1.0, norm[:60])
 
     hit = strong or best >= float(fuzzy)
     return (hit, best, snippet)

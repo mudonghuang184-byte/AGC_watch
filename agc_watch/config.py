@@ -25,13 +25,21 @@ V8 的两处硬变化（现场 2026-12-12 提出）：
 加载时强制校验采样周期，防止 T_s 配成 60 的整数倍造成周期性误报（技术方案 5.8）。
 """
 
-import io
 import json
 import math
 import os
+import re
+import tempfile
+from contextlib import contextmanager
+from copy import deepcopy
+from pathlib import Path
 
-from .source import canvas as canvas_mod
+from .source import SOURCE_TYPES, canvas as canvas_mod
 from .vision.freeze import safe_sample_period
+from .vision.ocr import keywords
+from . import protected
+from .evidence import validate_dirs
+from .alarm.notify import check_target
 
 CFG_VERSION = 9
 
@@ -170,7 +178,7 @@ DEFAULT_CONFIG = {
         # hide_self：抓屏时把本程序自己的窗口从画面里隐掉（WDA_EXCLUDEFROMCAPTURE），
         # 露出它后面的真实屏幕——AGC 和本软件同屏时，判据就不会吃到自己的界面。
         'screen': {'index': 0, 'interval': 0.2, 'mode': 'full',
-                   'rect': None, 'regions': [], 'hwnd': 0, 'title': '',
+                   'rect': None, 'regions': [], 'hwnd': 0, 'pid': 0, 'title': '',
                    'hide_self': True},
         'stream': {'url': ''},
         'external': {},
@@ -273,28 +281,41 @@ def _migrate_v1(cfg):
     return cfg
 
 
-def _migrate_screen_regions(cfg):
+def _valid_rect(rect):
+    return (isinstance(rect, (list, tuple)) and len(rect) == 4
+            and all(type(v) in (int, float) and 0 <= v <= 1 for v in rect)
+            and rect[2] > 0 and rect[3] > 0
+            and rect[0] + rect[2] <= 1 + 1e-9 and rect[1] + rect[3] <= 1 + 1e-9)
+
+
+def _migrate_screen_regions(cfg, from_version):
     """桌面采集的区域列表：旧版"框一块"升级成"框若干块"。"""
     sc = (cfg.get('source') or {}).get('screen')
     if not isinstance(sc, dict):
         return cfg
-    if (sc.get('mode') or 'full') == 'region':
+    raw = sc.get('regions', [])
+    legacy = 'version' not in cfg or from_version < CFG_VERSION or sc.get('mode') == 'region'
+    if legacy and 'regions' not in sc and sc.get('rect') is not None:
+        raw = [sc['rect']]        # 显式 [] 表示刚删空，不从旧镜像恢复
+    if not isinstance(raw, list):
+        raise ValueError('桌面采集区域应为列表，请核对区域配置。')
+    if sc.get('mode') == 'region':
         sc['mode'] = 'regions'
     regs, used = [], set()
-    for r in (sc.get('regions') or []):
-        rect = canvas_mod.clean_rect((r or {}).get('rect')
-                                     if isinstance(r, dict) else r)
+    for index, r in enumerate(raw, 1):
+        coords = r.get('rect') if isinstance(r, dict) else r
+        rect = canvas_mod.clean_rect(coords) if _valid_rect(coords) else None
         if not rect:
-            continue
+            raise ValueError('桌面采集区域 %d 的坐标无效或越界，请重新框选。' % index)
         rid = str((r or {}).get('id') or '') if isinstance(r, dict) else ''
-        if not rid or rid in used:
+        if rid in used:
+            raise ValueError('桌面采集区域编号重复：%s，请核对区域配置。' % rid)
+        if not rid:
             rid = 'r%d' % (len(regs) + 1)
             while rid in used:
                 rid = rid + '_'
         used.add(rid)
         regs.append({'id': rid, 'rect': rect})
-    if not regs and sc.get('rect'):
-        regs = [{'id': 'r1', 'rect': canvas_mod.clean_rect(sc['rect'])}]
     sc['regions'] = regs
     sc['rect'] = regs[0]['rect'] if regs else None
     if sc.get('mode') == 'regions' and not regs:
@@ -347,7 +368,7 @@ def _migrate_task_scope(cfg, from_version):
       · 其余按"升级那一刻的采集方式"归——现在选桌面就归 desk，否则归 video。
 
     这里不看版本号，只"缺了才补"：手写配置、或版本号丢了的老文件
-    （_deep_merge 会把默认的版本号顶上去）也能补对。已有合法 scope 的原样保留，
+    也能补对。已有合法 scope 的原样保留，
     所以反复加载、回退再升级都不会把任务搬来搬去。
     """
     src = (cfg.get('source') or {}).get('type') or 'usb'
@@ -361,10 +382,14 @@ def _migrate_task_scope(cfg, from_version):
 
 def migrate(cfg):
     """就地升级旧配置，返回 cfg。"""
-    try:
-        from_version = int(cfg.get('version') or 1)
-    except (TypeError, ValueError):
-        from_version = 1
+    # 无版本号的手写配置沿用原加载行为，不假定为拼接画布而改动坐标。
+    version = str(cfg.get('version', CFG_VERSION))
+    if not version.isdecimal():
+        raise ValueError('配置版本号无效。')
+    from_version = int(version)
+    if from_version > CFG_VERSION:
+        raise ValueError('配置版本 %s 高于本程序支持的版本 %d，请使用新版程序。'
+                         % (version, CFG_VERSION))
     if 'tasks' not in cfg and 'rois' in cfg:
         _migrate_v1(cfg)
     cfg.pop('rois', None)          # V1 字段不再保留，避免两套数据打架
@@ -374,6 +399,10 @@ def migrate(cfg):
     base_T_s = _as_float((cfg.get('timing') or {}).get('T_s'), 10.0)
 
     for i, t in enumerate(cfg.get('tasks') or []):
+        for kind in t.get('checks') or {}:
+            if kind not in CHECK_ORDER and kind != KIND_STAMP_OLD:
+                raise ValueError('任务「%s」含不支持的判据 %s，请核对程序版本。'
+                                 % (t.get('name') or i + 1, kind))
         t.setdefault('id', 't%d' % (i + 1))
         t.setdefault('enabled', True)
         t.setdefault('cooldown', int((cfg.get('notify') or {}).get('cooldown', 300)))
@@ -411,7 +440,7 @@ def migrate(cfg):
         # 一个判据都没勾的任务没有意义，自动置为停用（配置保留，随时能重新勾）
         if not any(merged[k].get('on') for k in CHECK_ORDER):
             t['enabled'] = False
-    _migrate_screen_regions(cfg)
+    _migrate_screen_regions(cfg, from_version)
     _migrate_screen_coords(cfg, from_version)
     _migrate_task_scope(cfg, from_version)
     cfg['version'] = CFG_VERSION
@@ -585,7 +614,13 @@ def validate(cfg):
                 errors.append('%s=%.0fs 超出 5~%d 秒范围（填 0 表示跟随采样周期 T_s）'
                               % (label, every, hi))
 
-    keep = int((cfg.get('store') or {}).get('keep_days', 30) or 30)
+    storage = cfg.get('store') or {}
+    if any(not isinstance(storage[k], str) or not storage[k].strip()
+           for k in ('dir', 'log_dir') if k in storage):
+        errors.append('截图和日志目录应为非空路径，请核对存证设置')
+    if not isinstance(storage.get('save_snapshot', True), bool):
+        errors.append('保存截图开关应为布尔值，请核对存证设置')
+    keep = int(storage.get('keep_days', 30) or 30)
     if not (1 <= keep <= 365):
         errors.append('日志保留天数 keep_days=%s 超出 1~365 天范围' % keep)
 
@@ -595,9 +630,15 @@ def validate(cfg):
         tid = task.get('id')
         if not name:
             errors.append('任务 %s 的名称为空' % tid)
-        if tid in ids:
+        # ID 会进入模板和截图文件名；与截图目录允许的短标识一致。
+        if (not isinstance(tid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,48}', tid)
+                or re.fullmatch(r'CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]', tid, re.I)):
+            errors.append('任务「%s」的编号无效，请使用 1~48 位英文字母、数字、'
+                          '下划线或短横线，且不能是系统保留名' % name)
+        elif tid in ids:
             errors.append('任务 id 重复：%s' % tid)
-        ids.add(tid)
+        else:
+            ids.add(tid)
         rect = task.get('rect') or []
         if len(rect) != 4 or any(v < 0 or v > 1 for v in rect):
             errors.append('任务「%s」的 rect 必须是 4 个 0~1 的比例值' % name)
@@ -655,6 +696,9 @@ def validate(cfg):
                     if c.get('expect') not in ('投入', '退出'):
                         errors.append('任务「%s」的期望状态必须为 投入 或 退出' % name)
                 elif mode == 'appear':
+                    hint = c.get('hint_keyword', '')
+                    if not isinstance(hint, str) or (hint and not keywords(hint)):
+                        errors.append('任务「%s」请填写有效的状态文字或取消核对' % name)
                     # 没学基线不算配置错误：刚勾上还没点"取当前画面为正常"，
                     # 运行时按"未配置"走 fail-safe 提示，界面一眼能看出缺什么。
                     thr = c.get('appear_threshold', 0.35)
@@ -703,45 +747,142 @@ def validate(cfg):
                 if mode == 'template' and not c.get('template'):
                     # 不算错误：刚建好还没取模板，运行时按"未配置"处理
                     pass
-                if mode == 'ocr' and not (c.get('keyword') or '').strip():
-                    pass
+                keyword = c.get('keyword')
+                if mode == 'ocr' and (not isinstance(keyword, str) or not keywords(keyword)):
+                    errors.append('任务「%s」请填写至少一个有效的 OCR 关键字' % name)
     return (len(errors) == 0), errors
 
 
-def load_config(path):
-    if not os.path.exists(path):
-        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    else:
-        with io.open(path, 'r', encoding='utf-8') as f:
-            user = json.load(f)
-        # 迁移必须在合并默认值之前：否则默认配置里的 tasks 会先占位，
-        # 旧版的 rois / kind 被静默丢弃，用户辛苦框好的区域全丢。
-        if 'tasks' not in user and 'rois' in user:
-            user = _migrate_v1(user)
-        if 'tasks' in user:
-            for tk in user['tasks']:
-                if 'checks' not in tk:
-                    tk['checks'] = _checks_from_kind(
-                        tk.get('kind', KIND_FREEZE), tk.get('params') or {})
-                    tk.pop('kind', None)
-                    tk.pop('params', None)
-        cfg = _deep_merge(json.loads(json.dumps(DEFAULT_CONFIG)), user)
-    migrate(cfg)
-    normalize_timing(cfg)
-    ok, errors = validate(cfg)
+def _checked_config(cfg, merge_defaults=False):
+    if not isinstance(cfg, dict) or not isinstance(cfg.get('tasks', []), list):
+        raise ValueError('配置格式错误：配置应为对象，任务应为列表。')
+    for key, default in DEFAULT_CONFIG.items():
+        if isinstance(default, dict) and not isinstance(cfg.get(key, default), dict):
+            raise ValueError('配置格式错误：%s 应为对象。' % key)
+    source = cfg.get('source', {})
+    if source.get('type', 'usb') not in dict(SOURCE_TYPES):
+        raise ValueError('采集来源类型无效，请核对采集配置。')
+    for kind, label in SOURCE_TYPES:
+        if not isinstance(source.get(kind, {}), dict):
+            raise ValueError('配置格式错误：%s 参数应为对象。' % label)
+    if source.get('screen', {}).get('mode', 'full') not in ('full', 'region', 'regions', 'window'):
+        raise ValueError('桌面采集方式无效，请核对采集配置。')
+    try:
+        # 先检查原始版本和缺失的键，避免默认 tasks/regions 掩盖旧 rois/rect。
+        migrate(cfg)
+        if merge_defaults:
+            cfg = _deep_merge(deepcopy(DEFAULT_CONFIG), cfg)
+        normalize_timing(cfg)
+        ok, errors = validate(cfg)
+    except (TypeError, AttributeError, KeyError, OverflowError, ValueError) as exc:
+        raise ValueError('配置字段格式错误：%s' % exc) from exc
     if not ok:
         raise ValueError('配置校验失败：\n  - ' + '\n  - '.join(errors))
     return cfg
 
 
+def _finite_number(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError('配置包含无效或超出范围的数字：%s' % value)
+    return number
+
+
+def _read_config(path):
+    try:
+        data = Path(path).read_bytes()
+    except FileNotFoundError:
+        if os.path.exists(os.fspath(path) + '.bak'):
+            raise ValueError('主配置缺失，但仍有备份，请先核对备份。')
+        return None, None
+    try:
+        cfg = json.loads(data.decode('utf-8'), parse_constant=_finite_number,
+                         parse_float=_finite_number)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError('配置文件不是有效的 UTF-8 JSON：%s' % exc) from exc
+    protected.unseal(cfg)
+    return data, _checked_config(cfg, merge_defaults=True)
+
+
+class ConfigLockError(OSError):
+    """无法独占配置，不能启动写入方。"""
+
+
+class ConfigBusyError(ConfigLockError):
+    """另一个进程已持有这份配置。"""
+
+
+@contextmanager
+def config_lock(path):
+    """GUI 与控制台在首次读取之前取得锁，原子替换主文件不影响锁。"""
+    from PySide6.QtCore import QLockFile
+
+    lock = QLockFile(os.path.realpath(path) + '.lock')
+    lock.setStaleLockTime(0)   # 持续值守可达数月，不能按文件年龄抢锁
+    if not lock.tryLock(0):
+        if lock.error() == QLockFile.LockError.LockFailedError:
+            raise ConfigBusyError('其他进程正在使用此配置，请检查托盘或控制台，退出后再试。\n%s' % path)
+        raise ConfigLockError('无法锁定配置，请检查目录的写入权限和磁盘空间。\n%s' % path)
+    try:
+        yield
+    finally:
+        lock.unlock()
+
+
+def load_config(path):
+    _, cfg = _read_config(path)
+    return cfg if cfg is not None else _checked_config(deepcopy(DEFAULT_CONFIG))
+
+
+def _atomic_write(path, data):
+    tmp = tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)),
+                                      prefix='.' + os.path.basename(path) + '.',
+                                      suffix='.tmp', delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
 def save_config(cfg, path):
-    migrate(cfg)
-    normalize_timing(cfg)
-    ok, errors = validate(cfg)
-    if not ok:
-        raise ValueError('配置校验失败：\n  - ' + '\n  - '.join(errors))
-    with io.open(path, 'w', encoding='utf-8') as f:
-        f.write(json.dumps(cfg, ensure_ascii=False, indent=2))
+    snapshot = _checked_config(deepcopy(cfg))
+    # 保存前重读原件。运行期间若文件损坏，不能用内存值覆盖它或上次有效备份。
+    previous, old = _read_config(path)
+    # 旧目录即使不安全也允许载入后改正；不能因恢复窗口状态擅自改写存证位置。
+    storage = snapshot.get('store', {})
+    old_storage = (old or {}).get('store', {})
+    if any(storage.get(k) != old_storage.get(k) for k in ('dir', 'log_dir', 'save_snapshot')):
+        validate_dirs(Path(path).absolute().parent, storage.get('dir', 'events'),
+                      storage.get('log_dir', 'logs'))
+    n = snapshot.get('notify', {})
+    prior = (old or {}).get('notify', {})
+    # 旧配置的无效地址仅停用外发，不能阻断本地监测及无关设置的保存。
+    if any(n.get(k) != prior.get(k) for k in ('webhook', 'webhook_kind', 'ntfy_token', 'approved')):
+        ok, why = check_target(n.get('webhook', ''), n.get('webhook_kind', 'wecom'),
+                               n.get('ntfy_token', ''), n.get('approved', ''))
+        if not ok:
+            raise ValueError('通知设置无效：' + why)
+    sealed = previous is not None and 'protected_connections' in json.loads(previous)
+    if sealed and old == snapshot:
+        # DPAPI 每次产生不同密文；无改动时须保留原有备份。
+        data = previous
+    else:
+        data = json.dumps(protected.seal(snapshot), ensure_ascii=False, indent=2,
+                          allow_nan=False).encode('utf-8')
+    if previous != data:
+        if previous is not None:
+            if not sealed and protected.has_connections(old):
+                previous = json.dumps(protected.seal(old), ensure_ascii=False,
+                                      indent=2, allow_nan=False).encode('utf-8')
+            _atomic_write(os.fspath(path) + '.bak', previous)
+        _atomic_write(path, data)
+    if cfg != snapshot:
+        cfg.clear()
+        cfg.update(snapshot)
     return path
 
 
@@ -769,7 +910,13 @@ def active_tasks(cfg):
     两套任务的坐标系不同（视频是播放器画面，桌面是整屏），把另一套也
     列出来不仅碍眼，还会让人以为"这条任务也在跑"。
     """
-    return tasks_of(cfg, current_scope(cfg))
+    scope = current_scope(cfg)
+    tasks = tasks_of(cfg, scope)
+    screen = (cfg.get('source') or {}).get('screen') or {}
+    if scope == SCOPE_DESK and screen.get('mode') == 'window':
+        # 区域任务永远是整屏坐标；切回整屏后再恢复，不改动任务配置。
+        return [t for t in tasks if not t.get('region')]
+    return tasks
 
 
 def enabled_tasks(cfg):

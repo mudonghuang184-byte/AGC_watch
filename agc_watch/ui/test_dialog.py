@@ -32,10 +32,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                                QPushButton, QSplitter, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
-from ..config import KIND_FREEZE, KIND_STATE, KIND_TEXT, make_task
+from ..config import KIND_FREEZE, KIND_STATE, KIND_TEXT, _valid_rect, active_tasks, make_task
+from ..evidence import EvidenceError, checked_shot, save_snapshot
 from ..runner import Monitor
 from ..vision import ocr as ocr_mod
-from ..vision import refcmp
+from ..vision import refcmp, roi
 from . import KIND_COLORS, KIND_LABELS, LEVEL_STYLE, QSS, state_style
 from .preview import PreviewWidget
 
@@ -99,14 +100,14 @@ class JudgeWorker(QThread):
     任务队列只保留最新一帧：判据慢时宁可少判几次，也不堆积积压。
     """
 
-    done = Signal(dict, float, float)      # res, cost_ms, 采样时刻
+    done = Signal(dict, float, float, object)  # 有事件时带上判定原帧，不在回调里另抓一帧
 
     def __init__(self, parent=None, lock=None):
         super(JudgeWorker, self).__init__(parent)
-        self._running = False
+        self._running = True       # 每次会话新建线程；run 不得覆盖启动前发出的停止请求
         self._lock = threading.Lock()
         self._monitor = None
-        self._job = None                   # (frame, now)
+        self._job = None                   # (frame, 单调采样时刻, 采样墙钟)
         # 正在算的那一帧：_job 已被取走但还没算完。少了这个标记，
         # busy() 会在"取走任务"的瞬间就骗人说空闲了。
         self._active = False
@@ -118,12 +119,12 @@ class JudgeWorker(QThread):
         with self._lock:
             self._monitor = monitor
 
-    def submit(self, frame, now):
+    def submit(self, frame, now, wall=None):
         """投递一帧；上一帧还没判完就替换它，避免慢判据把队列堆爆。"""
         with self._lock:
             if not self._running:
                 return False
-            self._job = (frame, float(now))
+            self._job = (frame, float(now), wall)
             return True
 
     def busy(self):
@@ -140,37 +141,40 @@ class JudgeWorker(QThread):
             return self._job is None and not self._active
 
     def stop(self):
-        self._running = False
         with self._lock:
+            self._running = False
             self._job = None
 
     def run(self):
-        self._running = True
-        while self._running:
+        while True:
             with self._lock:
+                if not self._running:
+                    return
                 job = self._job
                 self._job = None
                 monitor = self._monitor
+                self._active = job is not None and monitor is not None
             if job is None or monitor is None:
                 self.msleep(20)
                 continue
-            frame, now = job
-            with self._lock:
-                self._active = True
+            frame, now, wall = job
             t0 = time.perf_counter()
             try:
                 with self._step_lock:
-                    res = monitor.step(frame, now)
+                    res = monitor.step(frame, now, wall=wall)
             except Exception as exc:
                 # 线程内异常必须带回来，否则界面只会"没反应"，无从排查
                 res = {'tasks': {}, 'events': [{
-                    'time': time.strftime('%H:%M:%S'), 'ts': now,
+                    'time': time.strftime('%H:%M:%S', time.localtime(wall)),
+                    'ts': now if wall is None else wall,
                     'level': '警告', 'task': '判据线程', 'text': '判据执行异常：%s' % exc,
                     'shot': '', 'kind': 'device'}]}
             cost = (time.perf_counter() - t0) * 1000.0
             with self._lock:
                 self._active = False
-            self.done.emit(res, cost, now)
+                if not self._running:
+                    return
+            self.done.emit(res, cost, now, frame if res.get('events') else None)
 
 
 class OcrProbeDialog(QDialog):
@@ -461,7 +465,7 @@ def demo_tasks(ref_path=''):
         make_task('d%d-1' % d, '时钟秒位', _norm(RECT_CLOCK),
                   {KIND_FREEZE: {'on': True, 'D': 10}}, cooldown=0),
         make_task('d%d-2' % d, 'AGC压板', _norm(RECT_AGC),
-                  {KIND_STATE: {'on': True, 'expect': '投入', 'D': 2}},
+                  {KIND_STATE: {'on': True, 'mode': 'color', 'expect': '投入', 'D': 2}},
                   cooldown=0),
         make_task('d%d-3' % d, '远方压板', _norm(RECT_REMOTE),
                   {KIND_STATE: remote}, cooldown=0),
@@ -757,16 +761,8 @@ class TestDialog(QDialog):
         base.setdefault('notify', {})['cooldown'] = 0   # 测试里不要压掉重复报警
         base.setdefault('store', {})
 
-        # 测试台要能当场看到结果：正式配置 D=120 秒时没人会干等两分钟。
-        # 只改会话副本，主配置不动（和上面把 T_s 压到 2 秒是同一个道理）。
-        for tk in (base.get('tasks') or []):
-            c = (tk.get('checks') or {}).get(KIND_FREEZE) or {}
-            if c.get('on') and float(c.get('D', 0) or 0) > 15:
-                c['D'] = 15
-
-        mine = (base.get('tasks') or [])
-        if self.cmb_tasks.currentData() == 'mine' and mine:
-            base['tasks'] = mine
+        if self.cmb_tasks.currentData() == 'mine':
+            base['tasks'] = active_tasks(base)
         else:
             ref = demo_ref_path()
             tasks = demo_tasks(ref)
@@ -789,15 +785,28 @@ class TestDialog(QDialog):
         # 测试台才能"点一下就出结果"。只改会话副本，主配置不动。
         for tk in (base.get('tasks') or []):
             tk['T_s'] = 2.0
+            tk['cooldown'] = 0
+            for kind, check in tk['checks'].items():
+                check['every'] = 0
+                if kind == KIND_FREEZE and check.get('on') and float(check.get('D', 0)) > 15:
+                    check['D'] = 15
         return base
 
-    def _start(self):
-        self._timer.stop()
-        # 配置要重建 Monitor；先让后台线程把手上那帧做完并丢弃结果，
-        # 否则旧 monitor 的告警会混进新会话，看着像"切换后乱报"。
+    def _end_session(self):
+        self._stop()
+        self.monitor = None
         if self._worker is not None:
             self._worker.stop()
-            self._worker.wait(3000)
+            if not self._worker.wait(3000):
+                self._note_state('仍在等待判据线程结束，请稍后重试')
+                return False
+            self._worker.deleteLater()
+            self._worker = None
+        return True
+
+    def _start(self):
+        if not self._end_session():
+            return
         try:
             cfg = self._pick_cfg()
             self.monitor = Monitor(cfg)
@@ -808,6 +817,11 @@ class TestDialog(QDialog):
         self._rebuild_rows()
         self._samples = 0
         self._cost_ms = 0.0
+        self._quiet_until = 0.0
+        if not self.monitor.tasks:
+            self.preview.set_rois([])
+            self._note_state('当前采集方式下没有任务，请在主窗口添加任务或切换到内置演示任务')
+            return
         self._worker = JudgeWorker(self, lock=self._step_lock)
         self._worker.done.connect(self._on_judged)
         self._worker.set_monitor(self.monitor)
@@ -860,20 +874,29 @@ class TestDialog(QDialog):
             if quiet:
                 continue
             # 测试台也要留下"异常那一刻"的画面：否则用户只能看到表格里一行字，
-            # 没法验证"报警是不是真的带着截图"。文件名带 TB_ 前缀，和正式报警分开。
-            if ev.get('level') in ('严重', '警告') and not ev.get('repeat'):
-                ev['shot'] = self._snapshot(bgr, ev.get('task') or ev.get('task_id')
-                                            or 'event')
+            # 没法验证"报警是不是真的带着截图"。测试图单独存放，不混入正式报警目录。
+            if (self.main is not None and self.main.cfg['store']['save_snapshot']
+                    and ev.get('level') in ('严重', '警告') and not ev.get('repeat')
+                    and ev.get('kind') != 'device'):
+                try:
+                    rect = res['tasks'][ev['task_id']]['rect']
+                    if not _valid_rect(rect):
+                        raise ValueError('任务区域无效')
+                    ev['shot'] = self._snapshot(roi.crop(bgr, rect), ev['task_id'])
+                except EvidenceError as exc:
+                    ev['shot'] = ''
+                    ev['text'] += '（截图未保存：%s）' % exc
+                except (KeyError, ValueError, TypeError, OSError, cv2.error):
+                    ev['shot'] = ''
+                    ev['text'] += '（截图未保存，请检查任务区域和截图目录权限）'
             self._push_event(ev)
 
-    def _on_judged(self, res, cost_ms, now):
+    def _on_judged(self, res, cost_ms, now, bgr):
         """后台判据完成回调（Qt 信号自动切回 UI 线程）。"""
+        if self.sender() is not self._worker:
+            return
         self._cost_ms = cost_ms
         self._samples += 1
-        img = self._grab()               # 取当前帧存证据，不阻塞
-        bgr = qimage_to_bgr(img) if img is not None else None
-        if bgr is None:
-            bgr = np.zeros((1, 1, 3), np.uint8)
         self._apply_result(res, bgr, now)
         self._note_state()
 
@@ -890,6 +913,7 @@ class TestDialog(QDialog):
         if bgr is None:
             return
 
+        now, wall = time.monotonic(), time.time()
         if manual:
             # 手动"检测一次"走同步：调用方（含自动化测试）点完要立刻拿到结果。
             # 这条路径没有定时器在后面追，卡一次也能接受。
@@ -898,41 +922,23 @@ class TestDialog(QDialog):
             # 冻结状态机、去抖计数会被交错改写，结果既不可信也不可复现。
             t0 = time.perf_counter()
             with self._step_lock:
-                res = self.monitor.step(bgr, time.time(), force=True)
+                res = self.monitor.step(bgr, now, force=True, wall=wall)
             self._cost_ms = (time.perf_counter() - t0) * 1000.0
             self._samples += 1
-            self._apply_result(res, bgr, time.time())
+            self._apply_result(res, bgr, now)
             self._note_state('手动检测了一次')
             return
 
         # 自动节拍：交给后台线程。上一帧还没算完就替换掉，
         # 慢判据按自己的节奏跑，队列里始终只有最新一帧。
         if self._worker is not None:
-            self._worker.submit(bgr, time.time())
+            self._worker.submit(bgr, now, wall)
 
     def _snapshot(self, bgr, tag):
-        """把当前帧存到报警截图目录（TB_ 前缀，图像墙里能看、能删）。"""
-        if self.main is None:
-            return ''
-        try:
-            d = self.main.event_store.snap_dir
-        except Exception:
-            return ''
-        if not d:
-            return ''
-        try:
-            if not os.path.isdir(d):
-                os.makedirs(d)
-            safe = ''.join(ch for ch in (tag or 'event') if ch not in '\\/:*?"<>|')
-            name = 'TB_' + time.strftime('%Y%m%d_%H%M%S') + '_' + safe + '.jpg'
-            path = os.path.join(d, name)
-            ok, buf = cv2.imencode('.jpg', bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-            if ok:
-                buf.tofile(path)
-                return path
-        except Exception:
-            pass
-        return ''
+        """仅保存该次判定的任务区域，TB_ 前缀与正式报警分开。"""
+        store = self.main.event_store
+        return save_snapshot(bgr, store.snap_dir, tag, bench=True, quality=88,
+                             root=ROOT, log_dir=store.log_dir)
 
     def _fill(self, res):
         tasks = res.get('tasks') or {}
@@ -981,12 +987,10 @@ class TestDialog(QDialog):
         for t in self.monitor.tasks:
             if t.id != tid:
                 continue
-            t.rect = [float(v) for v in rect]
-            # 区域变了，旧区域的帧差/文字基准不能再沿用，否则会先报一次假异常
-            for j in t.judges.values():
-                if hasattr(j, 'reset'):
-                    j.reset()
-            self._quiet_until = time.time() + self._timer.interval() / 1000.0 * 1.5
+            with self._step_lock:
+                t.rect = [float(v) for v in rect]
+                t.set_enabled(t.enabled)    # 清除旧区域判据和跳帧缓存
+            self._quiet_until = time.monotonic() + self._timer.interval() / 1000.0 * 1.5
             self._tick(manual=True)
             self._note_state('已调整「%s」的位置（仅本窗口，主界面配置不变）' % t.name)
             return
@@ -998,6 +1002,7 @@ class TestDialog(QDialog):
             for kind in t.kinds_on():
                 rows.append((t, kind))
 
+        self.res_tbl.clearSpans()
         self.res_tbl.setRowCount(len(rows))
         for i, (t, kind) in enumerate(rows):
             name = QTableWidgetItem(t.name or str(t.id))
@@ -1057,11 +1062,13 @@ class TestDialog(QDialog):
     def _open_event_shot(self, row, _col):
         item = self.event_tbl.item(row, 3)
         path = item.data(Qt.UserRole) if item is not None else ''
-        if path and os.path.exists(path):
+        if path and self.main is not None:
             try:
-                os.startfile(path)
-            except Exception:
-                pass
+                os.startfile(checked_shot(path, self.main.event_store.snap_dir))
+            except EvidenceError as exc:
+                self._note_state('无法打开截图：%s' % exc)
+            except OSError:
+                self._note_state('无法打开截图，请检查文件权限和默认图片查看器')
         else:
             self._note_state('这一条没有存图（恢复、重复提醒与提示类事件不存图）')
 
@@ -1189,8 +1196,12 @@ class TestDialog(QDialog):
         self.cmb_state.blockSignals(False)
         self._apply_demo_flags()
         self.cmb_src.setCurrentIndex(0)          # 演示必须用内置画面
+        self.cmb_tasks.blockSignals(True)
         self.cmb_tasks.setCurrentIndex(0)        # 演示任务与画面对齐
+        self.cmb_tasks.blockSignals(False)
         self._start()
+        if self.monitor is None:
+            return
         self.btn_demo.setText('停止演示')
 
         for delay, act, val in DEMO_SCRIPT:
@@ -1267,13 +1278,18 @@ class TestDialog(QDialog):
 
     def closeEvent(self, ev):
         self._cancel_demo()
-        self._timer.stop()
-        self._preview_timer.stop()
-        if self._worker is not None:
-            self._worker.stop()
-            self._worker.wait(3000)      # 等判据线程收尾，避免退出时崩在半途
-        self.monitor = None
+        if not self._end_session():
+            ev.ignore()
+            return
         super(TestDialog, self).closeEvent(ev)
+
+    def reject(self):
+        # Esc 直接调用 reject，不经过窗口的 closeEvent。
+        if self._worker is not None:
+            self._cancel_demo()
+            if not self._end_session():
+                return
+        super(TestDialog, self).reject()
 
     def showEvent(self, ev):
         # 窗口关过一次再打开时判据实例已释放，这里重新建一套并立刻采样，

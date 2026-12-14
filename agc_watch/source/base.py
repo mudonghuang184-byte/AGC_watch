@@ -16,6 +16,32 @@ import threading
 import time
 
 
+class FrameFreshness:
+    """只接收本轮来源递增的新帧。重复读缓存不能刷新到达时钟。"""
+
+    def __init__(self):
+        self.seq = -1
+        self.arrival = None
+        self.age = 0.0
+
+    def check(self, frame, ts, seq, now, limit):
+        tick = time.monotonic()
+        gap = self.arrival is not None and tick - self.arrival >= limit
+        if frame is None or seq < self.seq:
+            return 'offline'
+        if seq == self.seq:
+            if self.arrival is not None:
+                self.age = tick - self.arrival
+            return 'offline' if gap or self.arrival is None else 'duplicate'
+        self.seq = seq
+        self.age = now - ts
+        if not (ts > 0 and 0 <= self.age < limit):
+            self.arrival = None
+            return 'offline'
+        self.arrival = tick - self.age
+        return 'gap' if gap else 'fresh'
+
+
 class LatestFrame(object):
     """容量为 1 的帧缓存，新帧直接覆盖旧帧。
 
@@ -26,13 +52,18 @@ class LatestFrame(object):
     def __init__(self):
         self._lock = threading.Lock()
         self._frame = None
-        self._ts = 0.0
+        self._captured = None
         self._seq = 0
 
     def put(self, frame, ts=None):
+        captured = time.monotonic()
+        if ts is not None:
+            # 外部帧的时间戳是墙钟；只在接收时换算一次，保留其已有延迟。
+            ts, wall = float(ts), time.time()
+            captured = captured - (wall - ts) if 0 < ts <= wall else None
         with self._lock:
             self._frame = frame
-            self._ts = time.time() if ts is None else float(ts)
+            self._captured = captured
             self._seq += 1
 
     def get(self):
@@ -40,13 +71,17 @@ class LatestFrame(object):
         with self._lock:
             if self._frame is None:
                 return None, 0.0, self._seq
-            return self._frame.copy(), self._ts, self._seq
+            frame = self._frame.copy()
+            # 接口仍返回墙钟秒。校时后依照单调帧龄映射，不能把陈帧变成新帧。
+            ts = (time.time() - (time.monotonic() - self._captured)
+                  if self._captured is not None else 0.0)
+            return frame, ts, self._seq
 
     def age(self):
         with self._lock:
-            if self._ts <= 0:
+            if self._captured is None:
                 return 0.0
-            return max(0.0, time.time() - self._ts)
+            return max(0.0, time.monotonic() - self._captured)
 
 
 class FrameSource(object):

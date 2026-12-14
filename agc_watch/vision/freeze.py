@@ -77,7 +77,8 @@ class FreezeJudge(object):
         self.T_std = float(T_std)
         self.ref_update_samples = int(ref_update_samples)
         self.warmup_samples = int(warmup_samples)
-        self.size = size
+        # size 仅限定一块临时差分数组的像素数，不再缩放采样图。
+        self._block_pixels = size[0] * size[1]
 
         self._prev = None
         self._last_change = None
@@ -119,23 +120,28 @@ class FreezeJudge(object):
         if g.size == 0:
             return self._verdict(now, 0.0, 0.0, 0.0, ST_BLOCKED)
 
-        mean_b = float(g.mean())
-        std_b = float(g.std())
-        if self._base_std is None:
-            self._base_std = std_b
-
-        small = cv2.resize(g, self.size, interpolation=cv2.INTER_AREA).astype(np.float32)
-        small -= small.mean()          # 减均值：抵消整体亮度缓慢漂移
-
+        if self._prev is not None and self._prev.shape != g.shape:
+            self.reset(now)     # 分辨率变了，上次基准不再是同一批像素
+        mean, std = cv2.meanStdDev(g)
+        mean_b, std_b = float(mean[0, 0]), float(std[0, 0])
         if self._prev is None:
-            self._prev = small.copy()
+            self._base_std = std_b
+            self._prev = g.copy()
             self._last_mean = mean_b
             self._n = 1
             return self._verdict(now, 0.0, mean_b, std_b, ST_WARMUP)
 
         # 与"上一次采样帧"比对（相邻帧差分）。不用长期参考帧：定期换参考帧会让
         # 冻结起判时间推迟整整一个刷新周期，实测可多滞后 25~30 秒。
-        ratio = float((np.abs(small - self._prev) > self.T_pix).mean())
+        # 两帧各减全图均值等价于帧差减均值差。分行计算，不能逐块减均值。
+        rows = max(1, self._block_pixels // g.shape[1])
+        changed = 0
+        for y in range(0, g.shape[0], rows):
+            d = np.subtract(g[y:y + rows], self._prev[y:y + rows], dtype=np.float64)
+            d -= mean_b - self._last_mean
+            np.abs(d, out=d)
+            changed += np.count_nonzero(d > self.T_pix)
+        ratio = float(changed) / g.size
         # "遮挡"必须是从有内容变成没内容：如果这块区域一开始就接近纯色（用户
         # 故意设的不变画面、纯仪表盘底色、锁屏），低方差本来就是它的常态，
         # 再当遮挡就会把静默计时一直清零，静态画面永远报不出卡死。
@@ -162,7 +168,7 @@ class FreezeJudge(object):
             st = ST_MOVING   # 本帧无变化，但未超时；下面的超时判断会覆盖成 FROZEN
 
         self._n += 1
-        self._prev = small.copy()   # 本次帧成为下一次比较的基准
+        self._prev[:] = g           # 只留一张原尺度灰度基准，不引用整张源帧
         self._last_mean = mean_b
         self.ratio = ratio
         self.silence = max(0.0, now - self._last_change)

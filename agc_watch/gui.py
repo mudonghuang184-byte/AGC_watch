@@ -3,20 +3,27 @@
 
     python -m agc_watch.gui
 
-首次运行会在项目根目录生成 agc_config.json，并带一套四区域示例布局。
+首次运行会在项目根目录生成 agc_config.json，初始任务为空。
 把窗口关掉不会退出程序（常驻托盘），要退出请用托盘菜单。
 """
 
+import hashlib
+import os
 import sys
+from pathlib import Path
+from uuid import uuid4
 
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
+from .config import ConfigBusyError, ConfigLockError, config_lock
+from .evidence import EvidenceError, checked_dir, owner
 from .ui.icon import app_icon
-from .ui.main_window import MainWindow
+from .ui.main_window import CFG_PATH, ConfigLoadError, MainWindow
 
 APP_ID = 'AGC.Watchdog'
-SERVER_NAME = 'AGC.Watchdog.instance'
+SERVER_NAME = APP_ID + '.' + hashlib.sha256(
+    os.path.normcase(os.path.realpath(CFG_PATH)).encode('utf-8')).hexdigest()[:16]
 
 
 def _set_app_user_model_id():
@@ -33,16 +40,7 @@ def _set_app_user_model_id():
 
 
 def _notify_running_instance():
-    """单实例守卫：已有实例在跑就把它唤到前台并返回 True。
-
-    为什么用 QLocalSocket 而不是系统互斥量：常驻托盘的窗口往往被最小化、
-    甚至藏在托盘里。只做"锁"的话用户双击图标只会看到"已在运行"，
-    却找不到窗口在哪。这里顺手把已有窗口拉到前台，才是真正解决问题的提醒。
-
-    探测失败（残留的命名管道、权限异常）一律按"没有实例"处理：
-    宁可多开一次，也不能让用户彻底打不开软件。
-    """
-    from PySide6.QtCore import QCoreApplication
+    """仅用于唤醒托盘窗口；即使管道超时，也不能绕过配置锁。"""
     from PySide6.QtNetwork import QLocalSocket
     sock = QLocalSocket()
     sock.connectToServer(SERVER_NAME)
@@ -95,7 +93,6 @@ def main(argv=None):
         import traceback
         path = _write_crash_log(traceback.format_exc())
         try:
-            from PySide6.QtWidgets import QApplication, QMessageBox
             if QApplication.instance() is not None:
                 box = QMessageBox()
                 box.setWindowTitle('AGC 盯屏守护 启动失败')
@@ -113,17 +110,16 @@ def main(argv=None):
 
 
 def _write_crash_log(text):
-    import os
     import time
     try:
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        folder = os.path.join(root, 'logs')
-        os.makedirs(folder, exist_ok=True)
-        path = os.path.join(folder, 'crash_%s.log' % time.strftime('%Y%m%d_%H%M%S'))
-        with open(path, 'w', encoding='utf-8') as f:
+        folder = Path(checked_dir('logs', root))
+        owner(folder, 'logs', create=True)
+        path = folder / ('crash_%s_%s.log' % (time.strftime('%Y%m%d_%H%M%S'), uuid4().hex))
+        with path.open('x', encoding='utf-8') as f:
             f.write(text)
-        return path
-    except Exception:
+        return str(path)
+    except (EvidenceError, OSError, UnicodeError):
         return ''
 
 
@@ -139,25 +135,26 @@ def _run(argv=None):
     app.setFont(QFont('Microsoft YaHei UI', 9))
     app.setQuitOnLastWindowClosed(False)
 
-    # 单实例：已有实例在跑就提醒并把它唤到前台，本进程直接退出
-    if _notify_running_instance():
-        from PySide6.QtWidgets import QMessageBox
-        box = QMessageBox()
-        box.setWindowTitle('AGC 盯屏守护已在运行')
-        box.setIcon(QMessageBox.Information)
-        box.setText('程序已经打开，请勿重复启动。')
-        box.setInformativeText('已尝试把正在运行的窗口唤到前台。\n'
-                              '如果没看到窗口，请检查任务栏或屏幕右下角的托盘图标。')
-        box.setStandardButtons(QMessageBox.Ok)
-        box.exec()
-        return 0
-
-    win = MainWindow()
-    win.show()
-    # server 必须持有引用，否则会被回收、管道随之关闭
-    win._instance_server = _serve_single_instance(win)
-    _warm_ocr_async(win)
-    return app.exec()
+    try:
+        with config_lock(CFG_PATH):
+            win = MainWindow(CFG_PATH)
+            win._instance_server = _serve_single_instance(win)
+            if win._instance_server is None:
+                QMessageBox.warning(win, '无法自动唤醒窗口',
+                                    '配置已独占。程序隐藏后，请从右下角托盘图标打开。')
+            win.show()
+            _warm_ocr_async(win)
+            return app.exec()
+    except ConfigBusyError as exc:
+        if _notify_running_instance():
+            QMessageBox.information(None, 'AGC 盯屏守护已在运行',
+                                    '已尝试唤醒窗口。若未显示，请检查任务栏或托盘图标。')
+            return 0
+        QMessageBox.warning(None, '配置正在使用', str(exc))
+        return 1
+    except (ConfigLockError, ConfigLoadError) as exc:
+        QMessageBox.critical(None, '配置加载失败', str(exc))
+        return 1
 
 
 def _warm_ocr_async(win):

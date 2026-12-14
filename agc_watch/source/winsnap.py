@@ -14,13 +14,14 @@
 
 约束：
     · 只用 ctypes 调 user32/gdi32，不引入 pywin32 这类额外依赖；
-    · 非 Windows 平台一律返回空列表 / None，调用方自动退回整屏抓取；
-    · PrintWindow 对个别硬件加速渲染的窗口会返回全黑，这里按"失败"处理，
-      由调用方退回"整屏截图 + 按窗口位置裁剪"，并在状态栏说明原因。
+    · 非 Windows 平台一律返回空列表 / None；
+    · PrintWindow 返回全黑时按失败处理，不能改用可能抓到遮挡物的整屏裁切。
 """
 
 import ctypes
+import os
 import sys
+from contextlib import ExitStack
 
 import numpy as np
 
@@ -30,6 +31,7 @@ IS_WINDOWS = (sys.platform == 'win32')
 # 不传这个标志时，Minimized/被遮挡/带硬件加速的窗口经常直接返回全黑。
 _PW_RENDERFULLCONTENT = 0x00000002
 _DWMWA_CLOAKED = 14
+_MAX_WINDOW_PIXELS = 4096 * 4096  # 单个 32 位位图最多 64 MiB，保留原始分辨率
 
 if IS_WINDOWS:
     _user32 = ctypes.WinDLL('user32', use_last_error=True)
@@ -66,6 +68,7 @@ if IS_WINDOWS:
     _user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT)]
     _user32.IsWindow.argtypes = [ctypes.c_void_p]
     _user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    _user32.IsIconic.argtypes = [ctypes.c_void_p]
     _user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
     _user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
                                        ctypes.c_int]
@@ -91,7 +94,7 @@ _GA_ROOT = 2
 
 # ----------------------------------------------------------------------
 def list_windows(min_w=160, min_h=90, skip_own=True):
-    """列出可抓取的顶层窗口，返回 [{'hwnd','title','w','h'}]。
+    """列出可抓取的顶层窗口，返回 [{'hwnd','pid','title','w','h'}]。
 
     过滤掉：不可见、无标题、被 DWM 隐藏（UWP 幽灵窗口）、尺寸过小的工具窗口。
     skip_own=True 时排除本进程自己的窗口——把自己的界面抓进来当监控源，
@@ -100,7 +103,7 @@ def list_windows(min_w=160, min_h=90, skip_own=True):
     if not IS_WINDOWS:
         return []
     out = []
-    own = _current_pid()
+    own = os.getpid()
 
     def _enum(hwnd, _lparam):
         try:
@@ -122,12 +125,10 @@ def list_windows(min_w=160, min_h=90, skip_own=True):
             w, h = r.right - r.left, r.bottom - r.top
             if w < min_w or h < min_h:
                 return True
-            if skip_own:
-                pid = ctypes.c_uint32(0)
-                _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                if pid.value == own:
-                    return True
-            out.append({'hwnd': int(hwnd), 'title': title, 'w': w, 'h': h,
+            pid = window_pid(hwnd)
+            if not pid or (skip_own and pid == own):
+                return True
+            out.append({'hwnd': int(hwnd), 'pid': pid, 'title': title, 'w': w, 'h': h,
                         'x': r.left, 'y': r.top})
         except Exception:
             pass
@@ -144,11 +145,13 @@ def list_windows(min_w=160, min_h=90, skip_own=True):
     return out
 
 
-def _current_pid():
-    try:
-        return ctypes.windll.kernel32.GetCurrentProcessId()
-    except Exception:
-        return -1
+def window_pid(hwnd):
+    if not IS_WINDOWS or not hwnd:
+        return 0
+    pid = ctypes.c_uint32(0)
+    if not _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
+        return 0
+    return pid.value
 
 
 def _is_cloaked(hwnd):
@@ -169,7 +172,8 @@ def is_window(hwnd):
     if not IS_WINDOWS or not hwnd:
         return False
     try:
-        return bool(_user32.IsWindow(ctypes.c_void_p(int(hwnd))))
+        return bool(_user32.IsWindow(hwnd) and _user32.IsWindowVisible(hwnd)
+                    and not _user32.IsIconic(hwnd) and not _is_cloaked(hwnd))
     except Exception:
         return False
 
@@ -202,15 +206,19 @@ def window_title(hwnd):
         return ''
 
 
-def find_by_title(substr):
-    """按标题包含关系找窗口（配置里的 hwnd 在重启后可能失效，用它兜底）。"""
-    key = (substr or '').strip()
+def matches_window(hwnd, pid, title):
+    """仅认可用户选择的身份；旧配置没有 PID 时需要重选。"""
+    return (hwnd > 0 and pid > 0 and pid != os.getpid() and bool(title)
+            and is_window(hwnd) and window_pid(hwnd) == pid and window_title(hwnd) == title)
+
+
+def find_by_title(title):
+    """只返回唯一同名的外部窗口；不能据此替代用户确认的身份。"""
+    key = (title or '').strip()
     if not key:
         return 0
-    for w in list_windows(min_w=80, min_h=40, skip_own=False):
-        if key in w['title']:
-            return w['hwnd']
-    return 0
+    matches = [w['hwnd'] for w in list_windows(min_w=80, min_h=40) if w['title'] == key]
+    return matches[0] if len(matches) == 1 else 0
 
 
 # ----------------------------------------------------------------------
@@ -227,21 +235,27 @@ def grab_window(hwnd):
     if not rect or rect[2] <= 0 or rect[3] <= 0:
         return None
     w, h = rect[2], rect[3]
+    if w * h > _MAX_WINDOW_PIXELS:
+        return None
 
     hdc_win = _user32.GetWindowDC(ctypes.c_void_p(int(hwnd)))
     if not hdc_win:
         return None
-    hdc_mem = _gdi32.CreateCompatibleDC(ctypes.c_void_p(hdc_win))
-    hbmp = _gdi32.CreateCompatibleBitmap(ctypes.c_void_p(hdc_win), w, h)
-    if not hdc_mem or not hbmp:
-        if hdc_mem:
-            _gdi32.DeleteDC(ctypes.c_void_p(hdc_mem))
-        _user32.ReleaseDC(ctypes.c_void_p(int(hwnd)), ctypes.c_void_p(hdc_win))
-        return None
-
-    old = None
+    cleanup = ExitStack()
     try:
+        cleanup.callback(_user32.ReleaseDC, ctypes.c_void_p(hwnd), ctypes.c_void_p(hdc_win))
+        hdc_mem = _gdi32.CreateCompatibleDC(ctypes.c_void_p(hdc_win))
+        if not hdc_mem:
+            return None
+        cleanup.callback(_gdi32.DeleteDC, ctypes.c_void_p(hdc_mem))
+        hbmp = _gdi32.CreateCompatibleBitmap(ctypes.c_void_p(hdc_win), w, h)
+        if not hbmp:
+            return None
+        cleanup.callback(_gdi32.DeleteObject, ctypes.c_void_p(hbmp))
         old = _gdi32.SelectObject(ctypes.c_void_p(hdc_mem), ctypes.c_void_p(hbmp))
+        if not old:
+            return None
+        cleanup.callback(_gdi32.SelectObject, ctypes.c_void_p(hdc_mem), ctypes.c_void_p(old))
         ok = _user32.PrintWindow(ctypes.c_void_p(int(hwnd)),
                                  ctypes.c_void_p(hdc_mem), _PW_RENDERFULLCONTENT)
         if not ok:
@@ -264,14 +278,7 @@ def grab_window(hwnd):
     except Exception:
         return None
     finally:
-        try:
-            if old:
-                _gdi32.SelectObject(ctypes.c_void_p(hdc_mem), ctypes.c_void_p(old))
-            _gdi32.DeleteObject(ctypes.c_void_p(hbmp))
-            _gdi32.DeleteDC(ctypes.c_void_p(hdc_mem))
-            _user32.ReleaseDC(ctypes.c_void_p(int(hwnd)), ctypes.c_void_p(hdc_win))
-        except Exception:
-            pass
+        cleanup.close()
 
     # 纯黑/近纯黑：PrintWindow 没抓到内容（硬件加速或最小化），当作失败
     if float(bgr.mean()) < 4.0 and float(bgr.std()) < 2.0:

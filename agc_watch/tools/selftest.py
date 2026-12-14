@@ -342,7 +342,9 @@ def suite_store():
     import shutil
     import tempfile
     import time as _time
+    from unittest.mock import patch
 
+    from ..evidence import save_snapshot
     from ..store import EventStore
 
     root = tempfile.mkdtemp(prefix='agc_log_')
@@ -357,12 +359,14 @@ def suite_store():
             with open(today, 'r', encoding='utf-8') as f:
                 n_lines = len([ln for ln in f if ln.strip()])
 
-        # 造过期日志 / 过期截图 / 无关文件，验证只删该删的
+        # 只有本程序新建、带目录归属的过期文件可清理；旧版同名格式保留。
+        with patch.object(st, 'today', return_value='2020-01-02'), patch.object(st, 'prune'):
+            owned_log = st.append({'level': '信息', 'text': '过期样本'})
+        owned_shot = save_snapshot(np.zeros((8, 8, 3), np.uint8), st.snap_dir, 't1', root=root)
         old_log = os.path.join(st.log_dir, 'AGC-2020-01-01.log')
         with open(old_log, 'w', encoding='utf-8') as f:
             f.write('x\n')
         shot_dir = st.snap_dir
-        os.makedirs(shot_dir, exist_ok=True)
         old_shot = os.path.join(shot_dir, '20200101_000000_t1.jpg')
         new_shot = os.path.join(shot_dir, '29990101_000000_t1.jpg')
         keep_file = os.path.join(shot_dir, 'readme.txt')
@@ -371,12 +375,14 @@ def suite_store():
                 f.write(b'x')
         past = _time.mktime((2020, 1, 1, 0, 0, 0, 0, 0, -1))
         os.utime(old_shot, (past, past))
+        os.utime(owned_shot, (past, past))
 
         n_log, n_shot = st.prune()
         tail = st.tail(2)
         ok = (n_lines == 3
-              and not os.path.exists(old_log)
-              and not os.path.exists(old_shot)
+              and (n_log, n_shot) == (1, 1)
+              and not os.path.exists(owned_log) and not os.path.exists(owned_shot)
+              and os.path.exists(old_log) and os.path.exists(old_shot)
               and os.path.exists(new_shot) and os.path.exists(keep_file)
               and len(tail) == 2 and tail[-1]['text'] == '第2条'
               and len(tail[-1]['time']) == 8)
@@ -901,8 +907,8 @@ def suite_notify():
       2. 异常持续时每 5 分钟推一次手机，值班第一个动作就是把通知关掉，
          真出事那次反而漏掉。所以默认"只发首报"。
     """
-    from ..alarm.notify import (Notifier, WebhookChannel, check_url,
-                                normalize_url)
+    from unittest.mock import patch
+    from ..alarm.notify import Notifier, _ntfy_payload, approval_key, check_url, normalize_url
 
     ok_url = (normalize_url('https://ntfy.sh/agc-x1') == 'https://ntfy.sh/agc-x1'
               and normalize_url('ps://ntfy.sh/agc-x1') == 'https://ntfy.sh/agc-x1'
@@ -916,20 +922,20 @@ def suite_notify():
                 and not check_url('https://ntfy.sh/agc-x1', 'wecom')[0]
                 and not check_url('ftp://foo', 'generic')[0])
 
-    ev = {'level': '严重', 'time': '10:00:00', 'task': '区域 2', 'kind': 'freeze',
-          'text': '数据连续 121 秒无变化', 'shot': 'C:/secret/x.jpg'}
-    n = Notifier({'notify': {'webhook': 'https://ntfy.sh/agc-x1',
-                             'webhook_kind': 'ntfy'}})
-    # 首报必发；持续中默认不发；勾上 repeat_push 才跟报警间隔一致
-    ok_first = n.notify(ev) is True
-    ok_repeat = n.notify(dict(ev, repeat=True)) is False
-    n.repeat_push = True
-    ok_repeat_on = n.notify(dict(ev, repeat=True)) is True
-    ok_recover = n.notify(dict(ev, level='恢复')) is False
-
-    payload = WebhookChannel('https://ntfy.sh/agc-x1', 'ntfy')._payload({
-        'level': '严重', 'task': 't', 'text': 'x', 'shot': 'C:/secret/x.jpg'})
-    ok_noshot = 'secret' not in str(payload) and 'shot' not in payload
+    ev = {'level': '严重', 'time': '10:00:00', 'task': '区域 secret', 'kind': 'freeze',
+          'task_id': 't2', 'text': 'secret OCR', 'shot': 'C:/secret/x.jpg'}
+    url = 'https://example.invalid/agc-x1'
+    n = Notifier({'notify': {'webhook': url, 'webhook_kind': 'ntfy',
+                             'approved': approval_key(url, 'ntfy')}})
+    # 只测入队与实际 ntfy 编码，不启动发送线程，不访问网络。
+    with patch.object(n.webhook, '_ensure_thread'):
+        ok_first = n.notify(ev) is True
+        ok_repeat = n.notify(dict(ev, repeat=True)) is False
+        n.repeat_push = True
+        ok_repeat_on = n.notify(dict(ev, repeat=True)) is True
+        ok_recover = n.notify(dict(ev, level='恢复')) is False
+    payload = _ntfy_payload(n.webhook._q.get_nowait()[-1])
+    ok_noshot = 'secret' not in str(payload) and '任务 2' in payload['title']
 
     ok = (ok_url and ok_check and ok_first and ok_repeat and ok_repeat_on
           and ok_recover and ok_noshot)

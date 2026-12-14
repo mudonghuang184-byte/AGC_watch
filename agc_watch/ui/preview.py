@@ -266,6 +266,7 @@ class PreviewWidget(QWidget):
             p.drawImage(QPointF(self._img_rect.x(), self._img_rect.y()), img)
 
         # ROI 叠加：没选中的用虚线细框，选中的实线粗框 + 手柄
+        tags = []
         for roi in self._rois:
             kinds = roi.get('kinds') or []
             # 停用的任务只留一道很淡的虚线，不写标签：它此刻没有在判，
@@ -297,31 +298,25 @@ class PreviewWidget(QWidget):
                 text = text[:17] + '…'
             p.setFont(QFont(self.font().family(), 8))
             fm = p.fontMetrics()
-            tw = fm.horizontalAdvance(text) + 10
-            tag = QRectF(px.left(), max(self._img_rect.top(), px.top() - 16), tw, 15)
-            p.fillRect(tag, color)
-            p.setPen(QColor('#FFFFFF'))
-            p.drawText(tag, Qt.AlignCenter, text)
+            text = fm.elidedText(text, Qt.ElideRight, max(0, self.width() - 10))
+            tw, th = fm.horizontalAdvance(text) + 10, fm.height() + 4
+            x = min(px.left(), self.width() - tw)
+            # 贴边或相邻框在小窗口容易叠字。优先框外上方，其次下方，不盖住读数。
+            for y in (px.top() - th - 2, px.bottom() + 2):
+                tag = QRectF(x, y, tw, th)
+                if y < 0 or y + th > self.height() or any(tag.intersects(t) for t in tags):
+                    continue
+                tags.append(tag)
+                p.fillRect(tag, color.darker(145))
+                p.setPen(QColor('#FFFFFF'))
+                p.drawText(tag, Qt.AlignCenter, text)
+                break
 
             if sel and not self._locked:
                 for box in self._handles(roi['rect']).values():
                     p.setPen(QPen(QColor('#1B5FA8'), 1.5))
                     p.setBrush(QBrush(QColor('#FFFFFF')))
                     p.drawRoundedRect(box, 1.5, 1.5)
-
-        # 锁定提示：不说清楚的话，现场只会觉得"框拖不动，软件卡了"
-        if self._locked and self._img is not None:
-            p.setFont(QFont(self.font().family(), 8))
-            fm = p.fontMetrics()
-            text = '区域已锁定 · 点工具栏「锁定」解锁'
-            tw = fm.horizontalAdvance(text) + 12
-            if tw < self.width() - 20:
-                box = QRectF(self.width() - tw - 10, self._img_rect.top() + 6, tw, 18)
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor(20, 22, 26, 190))
-                p.drawRoundedRect(box, 4, 4)
-                p.setPen(QColor('#E8B04B'))
-                p.drawText(box, Qt.AlignCenter, text)
 
         # 正在绘制的框
         if self._mode == 'create' and self._tmp:
@@ -349,17 +344,17 @@ class PreviewWidget(QWidget):
 
         以前这里只有两行提示文字，整块画面是一块死黑；现场看着像"程序挂了"。
         换成应用图标后一眼能确认"这是本程序、只是还没开始采"。
-        图标按控件短边现算尺寸（32~132），DPI 缩放后也不会糊。
+        图标按控件短边现算尺寸，给下方状态文字留出空间。
         """
-        side = int(max(32, min(132, min(self.width(), self.height()) * 0.30)))
+        side = int(max(32, min(84, min(self.width(), self.height()) * 0.24)))
         pm = idle_pixmap(side)
         cx = self.width() / 2.0
-        cy = self.height() / 2.0 - side * 0.12
+        cy = self.height() / 2.0 - 16
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         if pm is not None and not pm.isNull():
             p.drawPixmap(QPointF(cx - side / 2.0, cy - side / 2.0), pm)
         if self._idle_text:
-            p.setPen(QColor('#8B93A1'))
+            p.setPen(QColor('#CBD7E3'))
             p.setFont(QFont(self.font().family(), 10))
             box = QRectF(0, cy + side / 2.0 + 8, self.width(), 24)
             p.drawText(box, Qt.AlignHCenter | Qt.AlignTop, self._idle_text)

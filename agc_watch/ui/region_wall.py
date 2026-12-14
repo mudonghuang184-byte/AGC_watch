@@ -32,7 +32,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
-from . import STATE_STYLE
+from . import verdict_style
 
 _FRAME_MS = 130        # 画面刷新节流，和分块放大一致（约 7fps，看状态够用）
 _GAP = 6               # 格与格之间的缝
@@ -316,12 +316,7 @@ class RegionWall(QWidget):
         p.setFont(QFont(self.font().family(), 8))
         fm = p.fontMetrics()
 
-        state = v.get('state')
-        text, color = STATE_STYLE.get(state, (state or '未采样', '#8A8F98'))
-        if not on:
-            text, color = '已停用', '#8A8F98'
-        elif v.get('label'):
-            text = v['label']
+        text, color = verdict_style(v, on)
         if len(text) > 6:
             text = text[:5] + '…'
         tw = min(72, fm.horizontalAdvance(text) + 12)

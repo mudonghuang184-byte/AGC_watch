@@ -29,6 +29,7 @@
 这样不需要为三类画面（色块、文字、图表）分别调权重。
 """
 
+import math
 import os
 
 import cv2
@@ -72,24 +73,61 @@ def _as_bgr(img):
     return None
 
 
-def _luma(bgr_f):
-    """亮度（float32），系数用 ITU-R BT.601，与 cv2.cvtColor 一致。"""
-    b, g, r = bgr_f[:, :, 0], bgr_f[:, :, 1], bgr_f[:, :, 2]
-    return 0.114 * b + 0.587 * g + 0.299 * r
+def _pixel_stats(cur, ref):
+    """原尺度分行统计。亮度是线性组合，先做通道差再减亮度差与逐图相减等价。"""
+    chroma = 0.0
+    ratios = np.zeros(4)
+    rows = max(1, 65536 // cur.shape[1])
+    for y in range(0, cur.shape[0], rows):
+        a, b = cur[y:y + rows], ref[y:y + rows]
+        d = cv2.subtract(a, b, dtype=cv2.CV_32F)
+        d -= cv2.cvtColor(d, cv2.COLOR_BGR2GRAY)[:, :, None]
+        np.abs(d, out=d)
+        chroma += d.sum(dtype=np.float64)
+        ratios += np.array(color_ratios(a) + color_ratios(b)) * len(a)
+    return chroma / (cur.size * 255.0), ratios / len(cur)
 
 
-def _chroma_diff(curf, reff):
-    """色度残差差异 0~1：先各自减亮度均值，再比通道差。"""
-    dc = curf - _luma(curf)[:, :, None]
-    dr = reff - _luma(reff)[:, :, None]
-    return float(np.abs(dc - dr).mean()) / 255.0
+def aligned_match(cur, ref):
+    """同尺寸或仅相差对齐边界的图，返回最大 TM_CCOEFF_NORMED 及位置。"""
+    h, w = ref.shape[:2]
+    if h * w <= 512 * 512:
+        scores = cv2.matchTemplate(cur, ref, cv2.TM_CCOEFF_NORMED)
+        _, score, _, loc = cv2.minMaxLoc(scores)
+        return score, loc
+
+    # 大图只需比较 1 或至多 7x7 个位置，无需整图积分表和 FFT 缓冲。
+    # 对逐通道去均值后的向量，用 2<a,b> = |a|² + |b|² - |a-b|²。
+    ref_mean, ref_std = cv2.meanStdDev(ref)
+    ref_var = float((ref_std ** 2).sum())
+    if not ref_var:              # 与 OpenCV 对常量模板的定义一致
+        return 1.0, (0, 0)
+    best, loc = -1.0, (0, 0)
+    for y in range(cur.shape[0] - h + 1):
+        for x in range(cur.shape[1] - w + 1):
+            patch = cur[y:y + h, x:x + w]
+            mean, std = cv2.meanStdDev(patch)
+            var = float((std ** 2).sum())
+            score = 0.0
+            if var:
+                dist = cv2.norm(patch, ref, cv2.NORM_L2SQR) / (h * w)
+                dist -= float(((mean - ref_mean) ** 2).sum())
+                score = (var + ref_var - dist) / (2 * math.sqrt(var * ref_var))
+            if score > best:
+                best, loc = min(1.0, score), (x, y)
+    return best, loc
+
+
+def _std(img):
+    # 与原先 img.std() 一样，包含通道间的差异，不额外展开整幅浮点图。
+    return cv2.meanStdDev(img.reshape(len(img), -1))[1][0, 0]
 
 
 def _struct_diff(cur_u8, ref_u8):
     """结构相关差异 0~1；返回 (值, 是否有效)。"""
-    if float(cur_u8.std()) < MIN_STD or float(ref_u8.std()) < MIN_STD:
+    if _std(cur_u8) < MIN_STD or _std(ref_u8) < MIN_STD:
         return 0.0, False
-    ncc = float(cv2.matchTemplate(cur_u8, ref_u8, cv2.TM_CCOEFF_NORMED)[0, 0])
+    ncc, _ = aligned_match(cur_u8, ref_u8)
     # 正相关才有"像"的含义；负相关说明结构反了，按完全不同算
     return 1.0 - max(0.0, min(1.0, ncc)), True
 
@@ -107,10 +145,9 @@ def _align(cur, ref, pad=PAD):
     if pad <= 0 or h <= 2 * pad + 4 or w <= 2 * pad + 4:
         return cur, 0, 0
     core = ref[pad:h - pad, pad:w - pad]
-    if float(core.std()) < MIN_STD:        # 纯色块找对不准，别乱平移
+    if _std(core) < MIN_STD:              # 纯色块找对不准，别乱平移
         return cur, 0, 0
-    res = cv2.matchTemplate(cur, core, cv2.TM_CCOEFF_NORMED)
-    _, mx, _, loc = cv2.minMaxLoc(res)
+    mx, loc = aligned_match(cur, core)
     if mx < 0.3:                           # 响应太差，说明本来就不像，别硬对
         return cur, 0, 0
     dx, dy = loc[0] - pad, loc[1] - pad
@@ -130,29 +167,22 @@ def compare(cur_bgr, ref_bgr, weights=None):
         struct    0~1   结构相关差异
         struct_ok bool  结构项是否参与（纯色区为 False）
         shift     (dx,dy) 检测到的位移（像素）
-        size      (w,h) 参考图尺寸
+        size      (w,h) 当前 ROI 原始尺寸
     """
     cur = _as_bgr(cur_bgr)
     ref = _as_bgr(ref_bgr)
     if cur is None or ref is None:
         return None
 
-    h, w = ref.shape[:2]
-    if h < 4 or w < 4:
+    h, w = cur.shape[:2]
+    if min(h, w, *ref.shape[:2]) < 4:
         return None
-    if cur.shape[:2] != (h, w):
-        # 尺度无关：换分辨率/换窗口大小后仍然可比
-        cur = cv2.resize(cur, (w, h), interpolation=cv2.INTER_AREA)
+    if ref.shape[:2] != (h, w):
+        ref = cv2.resize(ref, (w, h), interpolation=cv2.INTER_AREA)
 
     cur, dx, dy = _align(cur, ref)
 
-    curf = cur.astype(np.float32)
-    reff = ref.astype(np.float32)
-
-    d_chroma = _chroma_diff(curf, reff)
-
-    g_cur, r_cur = color_ratios(cur)
-    g_ref, r_ref = color_ratios(ref)
+    d_chroma, (g_cur, r_cur, g_ref, r_ref) = _pixel_stats(cur, ref)
     d_gr_raw = abs(g_cur - g_ref) + abs(r_cur - r_ref)
     # 占比差常态在 0~2，实测同一画面抖动 <0.02、绿变红约 1.6~1.9。
     # 乘 1.5 让"绿变红"稳稳超过阈值，同时同一画面的噪声仍在 0.03 以内。

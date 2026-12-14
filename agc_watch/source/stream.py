@@ -120,7 +120,7 @@ def probe_stream(url, max_seconds=6.0):
     """
     import cv2
     apply_ffmpeg_options()
-    t0 = time.time()
+    t0 = time.monotonic()
     cap = None
     try:
         for candidate in url_candidates(url):
@@ -141,7 +141,7 @@ def probe_stream(url, max_seconds=6.0):
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
         n = 0
         deadline = t0 + max_seconds
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             ok, frame = cap.read()
             if ok and frame is not None:
                 n += 1
@@ -150,12 +150,13 @@ def probe_stream(url, max_seconds=6.0):
                     break
             else:
                 time.sleep(0.05)
-        cost = time.time() - t0
+        cost = time.monotonic() - t0
         if not n:
             return {'ok': False, 'err': '连上了但取不到画面（%.1f 秒内 0 帧）' % cost}
         return {'ok': True, 'w': w, 'h': h, 'fps': fps, 'n': n, 'cost': cost}
-    except Exception as exc:
-        return {'ok': False, 'err': str(exc)}
+    except Exception:
+        # 解码器异常可能包含完整流地址（含用户名、密码和查询参数）。
+        return {'ok': False, 'err': '取流异常，请检查设备、流地址和账号权限'}
     finally:
         if cap is not None:
             try:
@@ -173,3 +174,6 @@ class StreamSource(CaptureSource):
         cands = url_candidates(url)
         super(StreamSource, self).__init__(cands[0], mjpg=False)
         self._url_candidates = cands
+
+    def describe(self):
+        return '网络流'

@@ -13,10 +13,12 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QSizePolicy)
 
 from ..config import CHECK_ORDER, checks_on
-from . import CHECK_SHORT, KIND_COLORS, state_style
+from ..vision.ocr import keyword_labels
+from . import CHECK_SHORT, KIND_COLORS, badge_style, state_style, verdict_style
+from .icon import tool_icon
 from .widgets import CheckComboBox
 
-_ROW_H = 34
+_ROW_H = 38
 
 
 class TaskRow(QFrame):
@@ -37,14 +39,14 @@ class TaskRow(QFrame):
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 2, 8, 2)
-        lay.setSpacing(6)
+        lay.setSpacing(8)
 
         self.dot = QLabel()
         self.dot.setFixedSize(9, 9)
         lay.addWidget(self.dot)
 
         self.edit_name = QLineEdit(task.get('name') or '')
-        self.edit_name.setFixedWidth(104)
+        self.edit_name.setFixedWidth(124)
         self.edit_name.setToolTip('可直接改区域名称，回车生效')
         self.edit_name.editingFinished.connect(self._on_name_edited)
         lay.addWidget(self.edit_name)
@@ -54,7 +56,7 @@ class TaskRow(QFrame):
             [(k, CHECK_SHORT[k], KIND_COLORS.get(k, '#8A8F98'))
              for k in CHECK_ORDER],
             placeholder='未选判据')
-        self.cmb.setFixedWidth(118)
+        self.cmb.setFixedWidth(134)
         self.cmb.setToolTip('点开勾选这个区域要看什么，可多选')
         self.cmb.changed.connect(self._on_checks_changed)
         lay.addWidget(self.cmb)
@@ -62,10 +64,9 @@ class TaskRow(QFrame):
 
         self.badge = QLabel('初始化')
         self.badge.setAlignment(Qt.AlignCenter)
-        self.badge.setFixedHeight(20)
-        self.badge.setMinimumWidth(52)
-        self.badge.setStyleSheet('color:#FFFFFF;background:#8A8F98;'
-                                 'border-radius:10px;padding:0 8px;')
+        self.badge.setFixedHeight(22)
+        self.badge.setFixedWidth(68)
+        self.badge.setStyleSheet(badge_style())
         lay.addWidget(self.badge)
 
         # 勾了"文字"就把要看的关键字/模板直接写在行上，不然一行里只显示
@@ -73,11 +74,11 @@ class TaskRow(QFrame):
         self.scope = QLabel('')
         self.scope.setObjectName('scopeTag')
         self.scope.setFixedHeight(20)
-        self.scope.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+        self.scope.setFixedWidth(180)
         lay.addWidget(self.scope)
 
         self.detail = QLabel('等待采样…')
-        self.detail.setStyleSheet('color:#6B7280;')
+        self.detail.setObjectName('hint')
         self.detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.detail.setMinimumWidth(0)
         lay.addWidget(self.detail, 1)
@@ -93,9 +94,11 @@ class TaskRow(QFrame):
         self.btn_run.clicked.connect(self._on_toggle)
         lay.addWidget(self.btn_run)
 
-        self.btn_del = QPushButton('删除')
+        self.btn_del = QPushButton(tool_icon('trash-2'), '')
+        self.btn_del.setAccessibleName('删除任务')
+        self.btn_del.setToolTip('删除这个任务')
         self.btn_del.setObjectName('danger')
-        self.btn_del.setFixedWidth(46)
+        self.btn_del.setFixedWidth(32)
         self.btn_del.clicked.connect(lambda: self.removed.emit(self.tid))
         lay.addWidget(self.btn_del)
 
@@ -131,12 +134,11 @@ class TaskRow(QFrame):
         c = checks.get('text') or {}
         if c.get('on'):
             if c.get('mode', 'template') == 'ocr':
-                raw = (c.get('keyword') or '').strip()
-                if not raw:
+                kw = keyword_labels(c.get('keyword'))
+                if not kw:
                     parts.append('文字：待填关键字')
                 else:
-                    kw = [p.strip() for p in raw.split('|') if p.strip()]
-                    parts.append('文字：' + (kw[0] if len(kw) <= 1 else
+                    parts.append('文字：' + (kw[0] if len(kw) == 1 else
                                             '%s 等%d项' % (kw[0], len(kw))))
             else:
                 parts.append('文字：模板' if c.get('template') else '文字：待取模板')
@@ -150,7 +152,7 @@ class TaskRow(QFrame):
             self.scope.setVisible(False)
             return
         fm = QFontMetrics(self.scope.font())
-        self.scope.setText(fm.elidedText(full, Qt.ElideRight, 132))
+        self.scope.setText(fm.elidedText(full, Qt.ElideRight, self.scope.width() - 14))
         self.scope.setToolTip(full)
         self.scope.setVisible(True)
 
@@ -202,8 +204,9 @@ class TaskRow(QFrame):
         elif healthy is None:
             color = '#C99A2E'
         else:
-            color = '#E5E7EB'
-        self.cmb.setStyleSheet('QComboBox{border:1px solid %s;}' % color)
+            color = '#BCCBD8'
+        self.cmb.setStyleSheet('QComboBox{border-color:%s;}'
+                               'QComboBox:focus{border-color:#135EA8;}' % color)
 
     def sync_from_task(self, task):
         """外部改了配置后回填，不重建控件（重建会把展开的下拉框一起干掉）。"""
@@ -240,15 +243,13 @@ class TaskRow(QFrame):
     def update_verdict(self, v):
         if v is None:
             self.badge.setText('初始化')
-            self.badge.setStyleSheet('color:#FFF;background:#8A8F98;'
-                                     'border-radius:10px;padding:0 8px;')
+            self.badge.setStyleSheet(badge_style())
             self._show_detail('等待采样…')
             self._set_check_border(True)
             return
-        text, color = state_style(v.get('state'), v.get('healthy'))
-        self.badge.setText(v.get('label') or text)
-        self.badge.setStyleSheet('color:#FFFFFF;background:%s;'
-                                 'border-radius:10px;padding:0 8px;' % color)
+        text, color = verdict_style(v)
+        self.badge.setText(text)
+        self.badge.setStyleSheet(badge_style(color))
         self._show_detail(v.get('detail') or '')
 
         # 下拉框边框与悬停提示按各判据的实时结果刷新

@@ -7,8 +7,30 @@
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF, QStandardItem, \
     QStandardItemModel
-from PySide6.QtWidgets import (QComboBox, QSizePolicy, QStyle,
+from PySide6.QtWidgets import (QComboBox, QLabel, QSizePolicy, QStyle,
                                QStyledItemDelegate, QStyleOptionViewItem, QWidget)
+
+
+class ElidedLabel(QLabel):
+    """窄栏只省略绘制的尾部，保留原文供悬停和辅助功能读取。"""
+
+    def __init__(self, text):
+        super().__init__(text)
+        self.setTextFormat(Qt.PlainText)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setToolTip(text)
+
+    def setText(self, text):
+        super().setText(text)
+        self.setToolTip(text)
+
+    def paintEvent(self, event):
+        rect = self.contentsRect()
+        text = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, rect.width())
+        with QPainter(self) as painter:
+            painter.setPen(self.palette().windowText().color())
+            painter.drawText(rect, Qt.AlignVCenter | Qt.AlignLeft, text)
 
 
 class Sparkline(QWidget):

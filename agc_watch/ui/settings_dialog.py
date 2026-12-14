@@ -6,8 +6,10 @@
 """
 
 import copy
+import os
 import threading
 import time
+from urllib.parse import urlsplit
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
@@ -17,10 +19,13 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                                QStackedWidget, QTabWidget, QVBoxLayout,
                                QWidget)
 
-from ..alarm.notify import check_url, looks_ntfy, normalize_url, ntfy_topic
+from ..alarm.notify import (WebhookChannel, approval_key, check_target, check_url,
+                            looks_ntfy, normalize_url, ntfy_topic)
 from ..config import MIN_COOLDOWN, save_config
+from ..evidence import EvidenceError, validate_dirs
 from ..source import SOURCE_TYPES
 from ..source.stream import VENDOR_TEMPLATES, probe_stream
+from .side_panel import load_window_choices
 
 RESOLUTIONS = [('1280 x 720', (1280, 720)), ('1920 x 1080', (1920, 1080)),
                ('2560 x 1440', (2560, 1440)), ('3840 x 2160', (3840, 2160))]
@@ -34,20 +39,23 @@ def _hint(text):
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, cfg, autostart=False, cfg_path='', parent=None):
+    def __init__(self, cfg, autostart=False, cfg_path='', parent=None, save_inline=None):
         super(SettingsDialog, self).__init__(parent)
         self.setWindowTitle('全局设置')
         self.setMinimumWidth(520)
         self.cfg = copy.deepcopy(cfg)
         self.autostart = bool(autostart)
         self.cfg_path = cfg_path
-        # 页内「保存」过没有：关闭窗口时主窗口据此决定要不要重读配置
-        self._saved_inline = False
+        self._save_settings = save_inline
+        self._window = self.cfg['source']['screen']
         # 网络流"测试连接"用：线程里探，主线程轮询拿结果（不阻塞模态弹窗）
         self._stream_result = None
         self._stream_timer = QTimer(self)
         self._stream_timer.setInterval(120)
         self._stream_timer.timeout.connect(self._poll_stream_test)
+        self._hook_timer = QTimer(self)
+        self._hook_timer.setInterval(150)
+        self._hook_timer.timeout.connect(self._test_webhook_result)
         self._build()
         self._load()
 
@@ -151,7 +159,7 @@ class SettingsDialog(QDialog):
         self.cmb_scr_window.setToolTip('被别的窗口挡住也不影响抓取')
         self.cmb_scr_window.currentIndexChanged.connect(self._on_scr_window_pick)
         btn_refresh = QPushButton('刷新')
-        btn_refresh.clicked.connect(lambda: self._reload_windows(keep=True))
+        btn_refresh.clicked.connect(self._reload_windows)
         wr.addWidget(self.cmb_scr_window, 1)
         wr.addWidget(btn_refresh)
         form.addRow('监视窗口', self.w_scr_window)
@@ -188,7 +196,7 @@ class SettingsDialog(QDialog):
         self.w_scr_window.setVisible(mode == 'window')
         self.lbl_scr_region.setVisible(mode == 'regions')
         if mode == 'window' and self.cmb_scr_window.count() == 0:
-            self._reload_windows(keep=True)
+            self._reload_windows()
         self._update_scr_region_label()
 
     def _update_scr_region_label(self):
@@ -200,41 +208,11 @@ class SettingsDialog(QDialog):
         self.lbl_scr_region.setText('%d 块，合计占屏 %.0f%%（在主界面右侧「采集」里增删）'
                                     % (len(regs), area * 100))
 
-    def _reload_windows(self, keep=False):
-        """列出当前可见窗口。keep=True 时尽量保留已选中的那一项。"""
-        from ..source import winsnap
-        old_hwnd = int(getattr(self, '_scr_hwnd', 0) or 0)
-        old_title = getattr(self, '_scr_title', '') or ''
-        self.cmb_scr_window.blockSignals(True)
-        self.cmb_scr_window.clear()
-        wins = winsnap.list_windows() if winsnap.IS_WINDOWS else []
-        for it in wins:
-            label = '%s　（%d×%d）' % (it['title'], it['w'], it['h'])
-            self.cmb_scr_window.addItem(label, it)
-        if not wins:
-            self.cmb_scr_window.addItem('（没有可选窗口，请改用框选区域）', {})
-        # 恢复之前的选择：先按句柄，再按标题
-        idx = -1
-        for i in range(self.cmb_scr_window.count()):
-            d = self.cmb_scr_window.itemData(i) or {}
-            if old_hwnd and d.get('hwnd') == old_hwnd:
-                idx = i
-                break
-        if idx < 0 and old_title:
-            for i in range(self.cmb_scr_window.count()):
-                d = self.cmb_scr_window.itemData(i) or {}
-                if old_title in str(d.get('title', '')):
-                    idx = i
-                    break
-        self.cmb_scr_window.setCurrentIndex(max(0, idx))
-        self.cmb_scr_window.blockSignals(False)
-        if not keep or idx < 0:
-            self._on_scr_window_pick(self.cmb_scr_window.currentIndex())
+    def _reload_windows(self):
+        load_window_choices(self.cmb_scr_window, self._window)
 
     def _on_scr_window_pick(self, *_args):
-        d = self.cmb_scr_window.currentData() or {}
-        self._scr_hwnd = int(d.get('hwnd') or 0)
-        self._scr_title = str(d.get('title') or '')
+        self._window = self.cmb_scr_window.currentData() or {}
 
     def _page_replay(self):
         w = QWidget()
@@ -270,6 +248,7 @@ class SettingsDialog(QDialog):
         self.cmb_vendor.setToolTip('选厂商会带入常用地址模板，再把 user/pass/IP 换成实际值')
         form.addRow('厂商模板', self.cmb_vendor)
         self.ed_stream = QLineEdit()
+        self.ed_stream.setEchoMode(QLineEdit.PasswordEchoOnEdit)
         self.ed_stream.setPlaceholderText('rtsp://user:pass@192.168.1.64:554/Streaming/Channels/101')
         form.addRow('流地址', self.ed_stream)
         # 在 ed_stream 建好后再连接，避免 addItem 时首次触发覆盖
@@ -285,7 +264,7 @@ class SettingsDialog(QDialog):
         btn_save_stream.setToolTip('把流地址立刻写进配置文件，测完可直接关窗')
         btn_save_stream.clicked.connect(lambda: self._save_inline(self.lbl_stream_state))
         self.btn_test_stream = QPushButton('测试连接')
-        self.btn_test_stream.setToolTip('先保存，再按这个地址取几帧，验证能不能连上、分辨率与耗时')
+        self.btn_test_stream.setToolTip('按当前地址取几帧，不修改已保存的配置')
         self.btn_test_stream.clicked.connect(self._test_stream)
         row.addWidget(btn_save_stream)
         row.addWidget(self.btn_test_stream)
@@ -322,10 +301,8 @@ class SettingsDialog(QDialog):
         if not url:
             self.lbl_stream_state.setText('先填流地址')
             return
-        # 先落盘：测通了这套地址就是可用的，直接关窗不该丢
-        self._save_inline()
         self.btn_test_stream.setEnabled(False)
-        self.lbl_stream_state.setText('正在连接…（最长 8 秒，可继续改别的设置）')
+        self.lbl_stream_state.setText('正在连接…（测试不会保存配置）')
         self._stream_result = None
 
         def work(u=url):
@@ -452,6 +429,7 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
         form.setSpacing(8)
         self.ed_hook = QLineEdit()
+        self.ed_hook.setEchoMode(QLineEdit.PasswordEchoOnEdit)
         self.ed_hook.setPlaceholderText(
             '群机器人地址，或 ntfy 的 https://ntfy.sh/随机topic；留空则不发外部通知')
         # 主题名单独给一个复制按钮：手机端订阅要"一字不差"，手敲 test→text
@@ -478,6 +456,8 @@ class SettingsDialog(QDialog):
         form.addRow('接口类型', self.cmb_hook_kind)
 
         self.ed_ntfy_token = QLineEdit()
+        self.ed_ntfy_token.setEchoMode(QLineEdit.Password)
+        self.ed_hook.textEdited.connect(self.ed_ntfy_token.clear)
         self.ed_ntfy_token.setPlaceholderText(
             '仅自建 ntfy 私服需要；公共实例 ntfy.sh 留空即可')
         form.addRow('ntfy 令牌', self.ed_ntfy_token)
@@ -520,15 +500,14 @@ class SettingsDialog(QDialog):
         btn_save.setToolTip('把这一页填的地址/令牌立刻写进配置文件。\n'
                             '点完可以直接关窗口，不用再点底部的「保存」。')
         btn_save.clicked.connect(lambda: self._save_inline(self.lbl_hook_state))
-        btn_test = QPushButton('发送测试消息')
-        btn_test.setToolTip('先保存，再发一条测试消息到上面的地址')
-        btn_test.clicked.connect(self._test_webhook)
+        self.btn_test_hook = QPushButton('发送测试消息')
+        self.btn_test_hook.setToolTip('只测试当前地址，不修改已保存的配置')
+        self.btn_test_hook.clicked.connect(self._test_webhook)
         row.addWidget(btn_save)
-        row.addWidget(btn_test)
+        row.addWidget(self.btn_test_hook)
         row.addWidget(self.lbl_hook_state, 1)
         lay.addLayout(row)
-        lay.addWidget(_hint('点「保存」或「发送测试消息」都会把这一页立刻写进配置文件，'
-                            '填错了不用重来，也不用再点底部的保存。\n'
+        lay.addWidget(_hint('测试不会保存配置。此处的「保存」只提交本页通知设置。\n'
                             '企业微信/钉钉地址在群设置里添加机器人后获得；ntfy 用 '
                             'https://ntfy.sh/随机topic（手机装 ntfy App 订阅同一个 topic）。'
                             '发送走独立线程、不走本机代理，网络不通不会卡住监测。'))
@@ -565,16 +544,15 @@ class SettingsDialog(QDialog):
         self.sp_keep = QSpinBox()
         self.sp_keep.setRange(1, 365)
         self.sp_keep.setSuffix(' 天')
-        self.sp_keep.setToolTip('超过这个天数的日志文件与报警截图会自动删除')
+        self.sp_keep.setToolTip('仅清理本版新建的过期日志和截图，升级前的文件保留')
         form.addRow('日志保留', self.sp_keep)
         lay.addLayout(form)
 
         self.ck_shot = QCheckBox('报警时保存现场截图（双击日志行可打开）')
         lay.addWidget(self.ck_shot)
 
-        lay.addWidget(_hint('日志一天一个文件（AGC-2026-12-10.log），tab 分隔，'
-                            '可用 Excel 或记事本直接打开。超过保留天数的旧文件、'
-                            '以及本程序生成的超期报警截图会在每天写入时自动清理。'))
+        lay.addWidget(_hint('截图和日志请分别使用本机非同步的专用目录。'
+                            '只清理新建且已过期的受管文件，不迁移或删除历史存证。'))
         lay.addWidget(_hint('配置文件：%s' % (self.cfg_path or 'agc_config.json')))
         lay.addWidget(_hint('配置文件是纯 JSON，改坏了可直接删掉，程序会用默认值重建。'))
         lay.addStretch(1)
@@ -598,22 +576,16 @@ class SettingsDialog(QDialog):
             self.ed_replay.setText(path)
 
     def _pick_events(self):
-        path = QFileDialog.getExistingDirectory(self, '选择截图目录',
-                                                self.ed_events.text() or '')
+        path = QFileDialog.getExistingDirectory(self, '选择本机截图目录', os.getcwd())
         if path:
             self.ed_events.setText(path)
 
     def _pick_logs(self):
-        path = QFileDialog.getExistingDirectory(self, '选择日志目录',
-                                                self.ed_logs.text() or '')
+        path = QFileDialog.getExistingDirectory(self, '选择本机日志目录', os.getcwd())
         if path:
             self.ed_logs.setText(path)
 
     # ------------------------------------------------------------------
-    def saved_inline(self):
-        """窗口内点过「保存」没有：主窗口据此在关窗后重读配置。"""
-        return self._saved_inline
-
     def _hook_state(self, text, bad=False):
         """通知页那行状态：正常是灰字，出问题变红——不看着点根本注意不到。"""
         self.lbl_hook_state.setText(text)
@@ -621,35 +593,30 @@ class SettingsDialog(QDialog):
             'color:#B3261E;' if bad else '')
 
     def _save_inline(self, label=None):
-        """把当前填写内容立刻写进配置文件，**不关闭窗口**。
-
-        专门给"填地址 → 点测试 → 顺手关窗"这种用法兜底：以前只有底部「保存」
-        会落盘，测完直接关窗（或点取消）刚填的地址就丢了，下次还得重敲。
-
-        地址填错（少协议、类型和地址对不上）时**不落盘**并当场说明原因：
-        以前这类值会安静地存进去，然后每次告警都发不出去，界面上一点提示都没有。
-        """
-        cfg = self._collect()          # 先把地址规整、类型对齐，再校验
-        n = cfg.get('notify') or {}
-        ok, why = check_url(n.get('webhook', ''), n.get('webhook_kind', ''))
-        if not ok:
-            self._saved_inline = False
-            if label is not None:
-                self._hook_state('地址不能用：%s' % why, bad=True)
+        """页内保存不提交其他页面尚未确认的编辑。"""
+        cfg = copy.deepcopy(self.cfg)
+        if label is self.lbl_stream_state:
+            cfg['source']['stream']['url'] = self.ed_stream.text().strip()
+        elif label is self.lbl_hook_state:
+            cfg['notify'] = self._notify_values()
+        else:
+            cfg = self._collect()
+        if label is not self.lbl_stream_state and not self._confirm_hook(cfg['notify']):
             return False
-        path = self.cfg_path or 'agc_config.json'
         try:
-            save_config(cfg, path)
-        except (ValueError, OSError) as exc:
-            self._saved_inline = False
+            if self._save_settings is None:
+                save_config(cfg, self.cfg_path or 'agc_config.json')
+            elif not self._save_settings(cfg):
+                return False
+        except (ValueError, OSError):
             if label is not None:
-                self._hook_state('保存失败：%s'
-                                 % str(exc).replace('\n', ' ')[:90], bad=True)
+                label.setText('保存失败，请检查配置内容、目录权限和可用空间')
+                label.setStyleSheet('color:#B3261E;')
             return False
-        self._saved_inline = True
+        self.cfg = copy.deepcopy(cfg)
         if label is not None:
-            self._hook_state('已保存到配置文件（%s），可以直接关窗'
-                             % time.strftime('%H:%M:%S'))
+            label.setText('已保存到配置文件（%s）' % time.strftime('%H:%M:%S'))
+            label.setStyleSheet('')
         return True
 
     def _copy_topic(self):
@@ -662,8 +629,7 @@ class SettingsDialog(QDialog):
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(topic)
-        self._hook_state('已复制主题名「%s」—— 手机 ntfy App 里订阅时粘贴这一串，'
-                         '一个字母都不能差' % topic)
+        self._hook_state('已复制主题名，请在手机 ntfy App 里粘贴订阅')
 
     def _on_hook_kind(self):
         """令牌框只在 ntfy 通道显示，其余通道不打扰。"""
@@ -672,58 +638,56 @@ class SettingsDialog(QDialog):
         self.btn_copy_topic.setVisible(is_ntfy)
         # QFormLayout 里隐藏控件会自动收起对应 label 行，不用手动处理
 
-    def _test_webhook(self):
-        if not self.ed_hook.text().strip():
-            QMessageBox.information(self, '未填写地址', '请先填入 Webhook 地址。')
-            return
-        # 先落盘再发：测通了就说明这套配置能用，直接关窗也不会丢
-        saved = self._save_inline()
-        cfg = self._collect()
-        n = cfg.get('notify') or {}
-        ok, why = check_url(n.get('webhook', ''), n.get('webhook_kind', ''))
+    def _confirm_hook(self, n):
+        url, kind, token = n['webhook'], n['webhook_kind'], n['ntfy_token']
+        ok, reason = check_url(url, kind, token)
         if not ok:
-            self._hook_state('地址不能用：%s' % why, bad=True)
+            self.tabs.setCurrentIndex(2)
+            self._hook_state('地址不能用：' + reason, bad=True)
+            return False
+        if check_target(url, kind, token, n.get('approved', ''))[0]:
+            return True
+        p = urlsplit(url)
+        warning = '此地址将接收通知。请确认是场站核准的服务：\n%s://%s' % (p.scheme, p.netloc)
+        if p.scheme == 'http':
+            warning += '\n明文内网接口不能在路径中包含密钥。'
+        if QMessageBox.question(self, '确认自建通知服务', warning,
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            self._hook_state('未确认通知目标，未发送或保存', bad=True)
+            return False
+        n['approved'] = approval_key(url, kind)
+        return True
+
+    def _test_webhook(self):
+        n = self._notify_values()
+        if not n['webhook']:
+            self._hook_state('请先填入 Webhook 地址', bad=True)
             return
-        from ..alarm.notify import WebhookChannel
-        kind = n.get('webhook_kind', 'wecom')
-        ch = WebhookChannel(n.get('webhook', ''), kind,
-                            token=n.get('ntfy_token', ''))
-        started = ch.send({'level': '测试', 'time': time.strftime('%H:%M:%S'),
-                           'task': '设置对话框', 'kind': 'test',
-                           'text': '这是一条来自 AGC 盯屏守护的测试消息'})
-        if not started:
-            self._hook_state('发送失败：地址为空', bad=True)
+        if not self._confirm_hook(n):
             return
-        # 发送在独立线程里，等一拍再回填真实结果：以前只说"已提交"，
-        # 地址错了也照样这么写，等于把失败藏起来了。
+        ch = WebhookChannel(n['webhook'], n['webhook_kind'], token=n['ntfy_token'],
+                            approved=n.get('approved', ''))
+        if not ch.send({'level': '测试', 'time': time.strftime('%H:%M:%S'), 'kind': 'test'}):
+            self._hook_state('发送失败：' + ch.last_error, bad=True)
+            return
         self._test_ch = ch
-        self._test_saved = saved
-        self._hook_state('已提交，等服务器回应…')
-        QTimer.singleShot(1800, self._test_webhook_result)
+        self._hook_deadline = time.monotonic() + 8
+        self.btn_test_hook.setEnabled(False)
+        self._hook_state('正在等待服务器回执，测试不会保存配置…')
+        self._hook_timer.start()
 
     def _test_webhook_result(self):
-        ch = getattr(self, '_test_ch', None)
-        if ch is None:
+        result = self._test_ch.stats()
+        if result['sent']:
+            self._hook_state('服务器已受理测试消息，请在手机或群里确认')
+        elif result['last_error']:
+            self._hook_state('发送失败：' + result['last_error'], bad=True)
+        elif time.monotonic() < self._hook_deadline:
             return
-        saved = bool(getattr(self, '_test_saved', False))
-        if ch.sent:
-            if ch.kind == 'ntfy':
-                topic = ntfy_topic(ch.url)
-                # 服务器收下了就说明"发"这一段全通了，剩下的只能是手机订阅名
-                tip = ('已送达服务器 · 主题「%s」—— 手机没响就去 App 里核对订阅的主题名'
-                       '是否一字不差（test 打成 text 这种最常见），'
-                       '或用左边的「复制主题名」粘过去重新订阅' % topic)
-            else:
-                tip = '已发送成功 · 到群里确认是否收到'
-            if saved:
-                self._hook_state('已保存并发送 · ' + tip)
-            else:
-                self._hook_state('已发送成功，但保存失败，关窗后会丢 · ' + tip, bad=True)
-        elif ch.last_error:
-            self._hook_state('发送失败：%s' % ch.last_error, bad=True)
         else:
-            self._hook_state('已提交，服务器还没回音（网络慢或被拦）。'
-                             '到手机/群里再确认一次；地址和类型没问题就再点一次测试')
+            self._hook_state('测试超时，尚未确认服务器是否受理，请检查网络', bad=True)
+        self._hook_timer.stop()
+        self.btn_test_hook.setEnabled(True)
 
     # ------------------------------------------------------------------
     def _load(self):
@@ -747,12 +711,10 @@ class SettingsDialog(QDialog):
         self.cmb_scr_mode.setCurrentIndex(max(0, midx))
         self._scr_regions = [list((r or {}).get('rect') or [])
                              for r in (sc.get('regions') or [])]
-        self._scr_hwnd = int(sc.get('hwnd', 0) or 0)
-        self._scr_title = sc.get('title', '') or ''
         self.ck_hide_self.setChecked(bool(sc.get('hide_self', True)))
         self._on_scr_mode_changed()
         if self.cmb_scr_mode.currentData() == 'window':
-            self._reload_windows(keep=True)
+            self._reload_windows()
 
         rp = src.get('replay') or {}
         self.ed_replay.setText(rp.get('path', ''))
@@ -791,7 +753,7 @@ class SettingsDialog(QDialog):
         self.ck_boot.setChecked(self.autostart)
 
     def _collect(self):
-        cfg = self.cfg
+        cfg = copy.deepcopy(self.cfg)
         src = cfg.setdefault('source', {})
         kind = self.cmb_src.currentData()
         src['type'] = kind
@@ -806,8 +768,9 @@ class SettingsDialog(QDialog):
         sc['index'] = self.sp_scr_index.value()
         sc['interval'] = float(self.sp_scr_interval.value())
         sc['mode'] = self.cmb_scr_mode.currentData() or 'full'
-        sc['hwnd'] = int(getattr(self, '_scr_hwnd', 0) or 0)
-        sc['title'] = getattr(self, '_scr_title', '') or ''
+        sc['hwnd'] = int(self._window.get('hwnd') or 0)
+        sc['pid'] = int(self._window.get('pid') or 0)
+        sc['title'] = self._window.get('title') or ''
         sc['hide_self'] = self.ck_hide_self.isChecked()
         # regions 不在这里改：它属于"主界面右侧「采集」"的范畴，self.cfg 是深拷贝，
         # 原样带回去即可（migrate 会补齐 id / rect 格式）。
@@ -829,29 +792,7 @@ class SettingsDialog(QDialog):
         j['T_std'] = round(self.sp_tstd.value(), 2)
         j['stack_frames'] = int(self.sp_stack.value())
 
-        n = cfg.setdefault('notify', {})
-        n['popup'] = self.ck_popup.isChecked()
-        n['sound'] = self.ck_sound.isChecked()
-        n['tray'] = self.ck_tray.isChecked()
-        url = normalize_url(self.ed_hook.text())
-        kind = self.cmb_hook_kind.currentData()
-        # 地址是 ntfy 主题、类型还留着"企业微信"——这是手机上收不到通知最常见
-        # 的原因（发出去的是企微报文，ntfy 返回 400）。以地址为准当场改回来，
-        # 并把修正后的地址写回输入框，让人看得见。
-        if url and looks_ntfy(url) and kind != 'ntfy':
-            kind = 'ntfy'
-            idx = self.cmb_hook_kind.findData('ntfy')
-            if idx >= 0:
-                self.cmb_hook_kind.setCurrentIndex(idx)
-        if self.ed_hook.text() != url:
-            self.ed_hook.setText(url)
-            self.ed_hook.setCursorPosition(0)
-        n['webhook'] = url
-        n['webhook_kind'] = kind
-        n['ntfy_token'] = self.ed_ntfy_token.text().strip()
-        n['cooldown'] = self.sp_cooldown.value()
-        n['repopup'] = self.ck_repopup.isChecked()
-        n['repeat_push'] = self.ck_repeat_push.isChecked()
+        cfg['notify'] = self._notify_values()
 
         st = cfg.setdefault('store', {})
         st['dir'] = self.ed_events.text().strip() or 'events'
@@ -862,8 +803,44 @@ class SettingsDialog(QDialog):
         self.autostart = self.ck_boot.isChecked()
         return cfg
 
+    def _notify_values(self):
+        n = copy.deepcopy(self.cfg['notify'])
+        n['popup'] = self.ck_popup.isChecked()
+        n['sound'] = self.ck_sound.isChecked()
+        n['tray'] = self.ck_tray.isChecked()
+        url = normalize_url(self.ed_hook.text())
+        kind = self.cmb_hook_kind.currentData()
+        if looks_ntfy(url) and kind != 'ntfy':
+            kind = 'ntfy'
+            self.cmb_hook_kind.setCurrentIndex(self.cmb_hook_kind.findData(kind))
+        if self.ed_hook.text() != url:
+            self.ed_hook.setText(url)
+            self.ed_hook.setCursorPosition(0)
+        if url != n.get('webhook') or kind != n.get('webhook_kind'):
+            n.pop('approved', None)
+        n['webhook'] = url
+        n['webhook_kind'] = kind
+        n['ntfy_token'] = self.ed_ntfy_token.text().strip() if url and kind == 'ntfy' else ''
+        n['cooldown'] = self.sp_cooldown.value()
+        n['repopup'] = self.ck_repopup.isChecked()
+        n['repeat_push'] = self.ck_repeat_push.isChecked()
+        return n
+
     def accept(self):
-        self._collect()
+        cfg = self._collect()
+        st = cfg['store']
+        try:
+            validate_dirs(os.path.dirname(os.path.abspath(self.cfg_path or 'agc_config.json')),
+                          st['dir'], st['log_dir'])
+        except EvidenceError as exc:
+            QMessageBox.warning(self, '存证目录未保存', str(exc))
+            return
+        except OSError:
+            QMessageBox.warning(self, '存证目录未保存', '请检查目录访问权限或选择本机空目录。')
+            return
+        if not self._confirm_hook(cfg['notify']):
+            return
+        self.cfg = cfg
         super(SettingsDialog, self).accept()
 
     def result_cfg(self):

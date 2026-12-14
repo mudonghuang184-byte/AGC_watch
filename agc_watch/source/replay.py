@@ -17,8 +17,20 @@ class ReplaySource(object):
     def __init__(self, path, fps=None, loop=False):
         self.path = path
         self.cap = cv2.VideoCapture(path)
+        try:
+            self._read_metadata(fps, loop)
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
+
+    def _read_metadata(self, fps, loop):
         if not self.cap.isOpened():
-            raise IOError('无法打开视频文件：%s' % path)
+            raise IOError('无法打开视频文件，请检查文件格式和读取权限')
         src_fps = self.cap.get(cv2.CAP_PROP_FPS) or 25.0
         self.fps = float(fps or src_fps)
         self.dt = 1.0 / self.fps
@@ -69,23 +81,23 @@ class ReplaySource(object):
 
     # ------------------------------------------------------------------
     def frames(self, step_s=5.0):
-        """按 step_s 秒的间隔产帧，返回 (虚拟时刻, frame)。虚拟时钟从 0 开始。"""
-        t = 0.0
-        idx = 0
-        step = max(1, int(round(step_s * self.fps)))
-        while True:
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ok, frame = self.cap.read()
-            if not ok:
-                if self.loop:
-                    idx = 0
-                    t = 0.0
-                    continue
-                break
-            yield t, frame
-            idx += step
-            t += step * self.dt
-        self.cap.release()
+        """按 step_s 秒的间隔产帧，0 表示连续解码。返回从 0 开始的 (虚拟时刻, frame)。"""
+        try:
+            idx = 0
+            step = max(1, int(round(step_s * self.fps)))
+            while True:
+                if step_s or idx == 0:
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+                ok, frame = self.cap.read()
+                if not ok:
+                    if self.loop:
+                        idx = 0
+                        continue
+                    break
+                yield idx * self.dt, frame
+                idx += step
+        finally:
+            self.close()
 
 
 

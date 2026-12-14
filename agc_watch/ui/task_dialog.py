@@ -33,7 +33,6 @@ from ..vision import appearance
 from ..vision import ocr as ocr_mod
 from ..vision import refcmp
 from ..vision import roi as roi_mod
-from ..vision.state import dominant_color
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TPLDIR = os.path.join(ROOT, 'templates')
@@ -565,27 +564,7 @@ class TaskDialog(QDialog):
         form.addRow('期望状态', self.cmb_expect)
         lay.addLayout(form)
 
-        cal = _hint('颜色标定可选：不标定也能判，标定后更抗反光和色偏。')
-        cal.setToolTip('把光标移到 AGC 的绿色/红色压板上，点对应按钮记录当前颜色。\n'
-                       '不标定也能判；标定后更容易在反光或色偏的现场区分。')
-        lay.addWidget(cal)
-
-        row = QHBoxLayout()
-        self.sw_in = QLabel('投入色：未记录')
-        self.sw_out = QLabel('退出色：未记录')
-        for lab in (self.sw_in, self.sw_out):
-            lab.setMinimumWidth(120)
-            row.addWidget(lab)
-        lay.addLayout(row)
-
-        row2 = QHBoxLayout()
-        self.btn_in = QPushButton('记录当前为"投入"')
-        self.btn_in.clicked.connect(lambda: self._capture_color('投入'))
-        self.btn_out = QPushButton('记录当前为"退出"')
-        self.btn_out.clicked.connect(lambda: self._capture_color('退出'))
-        row2.addWidget(self.btn_in)
-        row2.addWidget(self.btn_out)
-        lay.addLayout(row2)
+        lay.addWidget(_hint('按画面中的绿色判投入、红色判退出。'))
         return w
 
     def _page_state_ref(self):
@@ -1061,34 +1040,6 @@ class TaskDialog(QDialog):
                                 '已把当前这块区域存为模板。\n'
                                 '注意：模板来自当前画面，请确认取模板时目标文字确实已出现。')
 
-    def _capture_color(self, label):
-        roi = self._roi_now()
-        if roi is None or roi.size == 0:
-            QMessageBox.information(self, '没有画面', '请先开始采集或载入回放画面。')
-            return
-        rgb = dominant_color(roi)
-        if rgb is None:
-            QMessageBox.warning(self, '取色失败',
-                                '这块区域里没找到明显的绿色或红色。请把区域框到压板色块上。')
-            return
-        c = self.task['checks'][KIND_STATE]
-        c.setdefault('colors', {})[label] = rgb
-        self._sync_swatches()
-        QMessageBox.information(self, '已记录', '已记录"当前画面"为 %s 颜色。' % label)
-
-    def _sync_swatches(self):
-        colors = self.task['checks'][KIND_STATE].get('colors') or {}
-        for label, lab in (('投入', self.sw_in), ('退出', self.sw_out)):
-            rgb = colors.get(label)
-            if not rgb:
-                lab.setText('%s色：未记录' % label)
-                lab.setStyleSheet('color:#8A8F98;')
-                continue
-            lab.setText('%s色：RGB(%d,%d,%d)' % (label, rgb[0], rgb[1], rgb[2]))
-            lab.setStyleSheet('border:1px solid #E5E7EB;border-radius:6px;padding:4px 8px;'
-                              'background:rgb(%d,%d,%d);color:%s;'
-                              % (rgb[0], rgb[1], rgb[2],
-                                 '#FFFFFF' if sum(rgb) < 420 else '#1F2430'))
 
     # ------------------------------------------------------------------
     def _load(self):
@@ -1166,7 +1117,6 @@ class TaskDialog(QDialog):
             self.lbl_ocr.setToolTip('文字判据会自动降级为"未配置"，不影响其它判据')
             self.lbl_ocr.setStyleSheet('color:#A32D2D;')
 
-        self._sync_swatches()
         tpl = x.get('template', '')
         if tpl and os.path.exists(tpl):
             img = cv2.imdecode(np.fromfile(tpl, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -1229,6 +1179,20 @@ class TaskDialog(QDialog):
                                   '这块区域不会参与判定。')
             self.lbl_warn.setVisible(True)
             self.tabs.setCurrentIndex(0)     # 回到"基本"页，一眼看到汇总
+            return False
+        state, text = t['checks'][KIND_STATE], t['checks'][KIND_TEXT]
+        if (state['on'] and state['mode'] == 'appear' and self.ck_hint.isChecked()
+                and not ocr_mod.keywords(state['hint_keyword'])):
+            self.tabs.setCurrentIndex(2)
+            self.ed_hint.setFocus()
+            self.lbl_warn.setText('请填写有效的异常文字，或取消“同时核对状态文字”。')
+            self.lbl_warn.setVisible(True)
+            return False
+        if text['on'] and text['mode'] == 'ocr' and not ocr_mod.keywords(text['keyword']):
+            self.tabs.setCurrentIndex(3)
+            self.ed_keyword.setFocus()
+            self.lbl_warn.setText('请填写至少一个有效的 OCR 关键字，多个词之间用 | 分隔。')
+            self.lbl_warn.setVisible(True)
             return False
         self.lbl_warn.setVisible(False)
         return True

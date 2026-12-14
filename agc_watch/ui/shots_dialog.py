@@ -12,49 +12,21 @@
 import os
 import time
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QFile, QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QImageReader, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QHBoxLayout,
                                QLabel, QListWidget, QListWidgetItem,
                                QMessageBox, QPushButton, QVBoxLayout)
 
 from . import QSS
+from ..evidence import EvidenceError, checked_dir, checked_shot, managed_shots
 
-SHOT_EXT = ('.jpg', '.jpeg', '.png', '.bmp')
 THUMB = QSize(176, 99)
 
 
 def _to_trash(paths):
-    """把文件送进回收站；失败则返回 False，由调用方决定是否强删。
-
-    用 Win32 的 SHFileOperation + FOF_ALLOWUNDO：和资源管理器里按 Delete 同一套语义，
-    误删可以恢复。非 Windows 或调用失败时不静默强删。
-    """
-    if not paths:
-        return True
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class SHFILEOPSTRUCTW(ctypes.Structure):
-            _fields_ = [('hwnd', wintypes.HWND),
-                        ('wFunc', wintypes.UINT),
-                        ('pFrom', wintypes.LPCWSTR),
-                        ('pTo', wintypes.LPCWSTR),
-                        ('fFlags', ctypes.c_uint16),
-                        ('fAnyOperationsAborted', wintypes.BOOL),
-                        ('hNameMappings', ctypes.c_void_p),
-                        ('lpszProgressTitle', wintypes.LPCWSTR)]
-
-        buf = '\0'.join(os.path.abspath(p) for p in paths) + '\0\0'
-        op = SHFILEOPSTRUCTW()
-        op.wFunc = 3                      # FO_DELETE
-        op.pFrom = buf
-        op.fFlags = 0x0040 | 0x0010 | 0x0004 | 0x0400   # ALLOWUNDO|NOCONFIRM|SILENT|NOERRORUI
-        rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
-        return rc == 0 and not op.fAnyOperationsAborted
-    except Exception:
-        return False
+    """只送系统回收站，任一失败即停止，不退回永久删除。"""
+    return all(QFile(path).moveToTrash() for path in paths)
 
 
 def _human_size(n):
@@ -128,8 +100,8 @@ class ShotsDialog(QDialog):
         self.list.itemSelectionChanged.connect(self._sync_buttons)
         lay.addWidget(self.list, 1)
 
-        self.lbl_hint = QLabel('双击缩略图看大图；选中后按 Delete 键或点「删除选中」'
-                               '送进回收站。截图只在报警时生成，恢复与重复提醒不占图。')
+        self.lbl_hint = QLabel('这里只列出受管截图。旧图不会自动迁移或删除，'
+                               '未列出的旧图可从原日志双击查看。删除选中项需确认后送入回收站。')
         self.lbl_hint.setObjectName('hint')
         self.lbl_hint.setWordWrap(True)
         lay.addWidget(self.lbl_hint)
@@ -138,32 +110,11 @@ class ShotsDialog(QDialog):
 
     # ------------------------------------------------------------------
     def _dir(self):
-        d = getattr(self.store, 'snap_dir', '') or ''
-        return d
+        return checked_dir(self.store.snap_dir)
 
     def _files(self):
-        d = self._dir()
-        if not d or not os.path.isdir(d):
-            return []
-        out = []
-        for name in os.listdir(d):
-            if not name.lower().endswith(SHOT_EXT):
-                continue
-            p = os.path.join(d, name)
-            try:
-                out.append((os.path.getmtime(p), p))
-            except OSError:
-                pass
-        out.sort(reverse=True)
-        return out
-
-    @staticmethod
-    def _stamp(path):
-        name = os.path.basename(path)
-        try:
-            return time.strftime('%H:%M:%S', time.strptime(name[:15], '%Y%m%d_%H%M%S'))
-        except Exception:
-            return ''
+        return sorted(((os.path.getmtime(p), p) for p in managed_shots(self._dir())),
+                      reverse=True)
 
     def _task_of(self, path):
         name = os.path.basename(path)
@@ -172,19 +123,32 @@ class ShotsDialog(QDialog):
         if body.startswith('TB_'):          # 功能测试台存的图，和正式报警分开标
             prefix = '测试台 · '
             body = body[3:]
-        tag = body[16:] if len(body) > 16 else ''
+        # 日期、时间、agc、目录标记、轮次之后是任务 ID，ID 本身可以有下划线。
+        tag = body.split('_', 5)[-1]
         return prefix + self._names.get(tag, tag or '事件')
 
     def reload(self):
         sel = self._selected_paths()
         self.list.clear()
-        files = self._files()
+        try:
+            files = self._files()
+            directory = self._dir()
+        except (EvidenceError, OSError) as exc:
+            self.lbl_info.setText(str(exc) if isinstance(exc, EvidenceError)
+                                  else '读取截图目录失败，请检查权限后刷新')
+            self.btn_dir.setEnabled(False)
+            self._sync_buttons()
+            return
+        self.btn_dir.setEnabled(True)
         total = 0
         for mtime, path in files:
             try:
+                path = checked_shot(path, directory, managed_only=True)
                 total += os.path.getsize(path)
-            except OSError:
-                pass
+            except (EvidenceError, OSError):
+                self.lbl_info.setText('截图已变动，请检查截图目录后刷新')
+                self._sync_buttons()
+                return
             reader = QImageReader(path)
             reader.setAutoTransform(True)
             reader.setScaledSize(THUMB)
@@ -203,9 +167,9 @@ class ShotsDialog(QDialog):
         n = len(files)
         if n:
             self.lbl_info.setText('共 %d 张，占用 %s　·　%s'
-                                  % (n, _human_size(total), self._dir()))
+                                  % (n, _human_size(total), directory))
         else:
-            self.lbl_info.setText('还没有报警截图　·　%s' % (self._dir() or '未设置目录'))
+            self.lbl_info.setText('还没有受管截图　·　%s' % directory)
         self._sync_buttons()
 
     def _selected_paths(self):
@@ -224,32 +188,35 @@ class ShotsDialog(QDialog):
         paths = self._selected_paths()
         if not paths:
             return
-        for p in paths[:1]:
-            try:
-                os.startfile(p)
-            except Exception as exc:
-                QMessageBox.warning(self, '打不开截图', str(exc))
+        try:
+            os.startfile(checked_shot(paths[0], self._dir(), managed_only=True))
+        except EvidenceError as exc:
+            QMessageBox.warning(self, '打不开截图', str(exc))
+        except OSError:
+            QMessageBox.warning(self, '打不开截图', '请刷新后重试，并检查本机看图程序')
 
     def _open_dir(self):
-        d = self._dir()
         try:
-            if d and not os.path.isdir(d):
-                os.makedirs(d)
+            d = self._dir()
+            if not os.path.isdir(d):
+                QMessageBox.warning(self, '打不开文件夹', '目录还不存在，请先保存一张报警截图')
+                return
             os.startfile(d)
-        except Exception as exc:
+        except EvidenceError as exc:
             QMessageBox.warning(self, '打不开文件夹', str(exc))
+        except OSError:
+            QMessageBox.warning(self, '打不开文件夹', '请检查本机截图目录和访问权限')
 
     def _delete_selected(self):
-        paths = [p for p in self._selected_paths()
-                 if os.path.exists(p)]
+        paths = self._selected_paths()
         if not paths:
             return
-        total = 0
-        for p in paths:
-            try:
-                total += os.path.getsize(p)
-            except OSError:
-                pass
+        try:
+            total = sum(os.path.getsize(checked_shot(p, self._dir(), managed_only=True))
+                        for p in paths)
+        except (EvidenceError, OSError):
+            QMessageBox.warning(self, '无法删除', '选中项不是当前目录的受管截图，请刷新后重试')
+            return
         ans = QMessageBox.question(
             self, '删除报警截图',
             '将把 %d 张截图（%s）送进 Windows 回收站。\n\n'
@@ -258,24 +225,19 @@ class ShotsDialog(QDialog):
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if ans != QMessageBox.Yes:
             return
-        ok = _to_trash(paths)
-        if not ok:
-            ans = QMessageBox.question(
-                self, '无法送入回收站',
-                '系统回收站接口不可用（或部分文件被占用）。\n'
-                '是否直接永久删除这 %d 张截图？' % len(paths),
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if ans != QMessageBox.Yes:
-                return
-            for p in paths:
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-        n = len(paths)
+        # 确认窗口打开期间，目录或选中的文件都可能已经更换。
+        try:
+            paths = [checked_shot(p, self._dir(), managed_only=True) for p in paths]
+            ok = _to_trash(paths)
+        except (EvidenceError, OSError):
+            ok = False
         self.reload()
+        if not ok or any(os.path.lexists(p) for p in paths):
+            QMessageBox.warning(self, '未完成删除', '截图未全部送入回收站，请检查目录和文件占用后重试')
+            return
+        n = len(paths)
         self.deleted.emit(n)
-        QMessageBox.information(self, '已删除', '已删除 %d 张报警截图。' % n)
+        QMessageBox.information(self, '已删除', '已将 %d 张报警截图送入回收站。' % n)
 
     def keyPressEvent(self, ev):
         if ev.key() in (Qt.Key_Delete, Qt.Key_Backspace):

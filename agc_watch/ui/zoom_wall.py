@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (QGridLayout, QLabel, QScrollArea,
                                QSizePolicy, QWidget)
 
 from ..config import checks_on
-from . import CHECK_SHORT, KIND_COLORS, STATE_STYLE
+from . import CHECK_SHORT, KIND_COLORS, verdict_style
 from .imaging import scale_image
 
 _FRAME_MS = 130          # 画面刷新节流：卡片要缩放绘制，按 30fps 刷会白烧 CPU
@@ -198,12 +198,7 @@ class ZoomCard(QWidget):
             p.drawEllipse(QRectF(dot_x + i * 11, r.top() + 10, 7, 7))
 
         # 状态胶囊（文字截短，避免压住名称和判据点）
-        state = v.get('state')
-        text, color = STATE_STYLE.get(state, (state or '未采样', '#8A8F98'))
-        if not enabled:
-            text, color = '已停用', '#8A8F98'
-        elif v.get('label'):
-            text = v['label']
+        text, color = verdict_style(v, enabled)
         if len(text) > 7:
             text = text[:6] + '…'
         p.setFont(QFont(self.font().family(), 8))

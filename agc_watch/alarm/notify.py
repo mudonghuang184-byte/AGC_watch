@@ -5,7 +5,7 @@ Webhook 支持四种格式，填个地址就能用：
     wecom    企业微信群机器人   {"msgtype":"text","text":{"content":...}}
     dingtalk 钉钉群机器人       同上
     generic  自定义接口         {"text":..., "level":..., "task":...}
-    ntfy     ntfy 手机推送       POST 到 topic URL，标题/优先级走 HTTP 头
+    ntfy     ntfy 手机推送       POST 到服务器根地址，主题/标题/优先级走 JSON
 
 ntfy 两种服务器共用一套代码：
     公共实例  https://ntfy.sh/<随机topic>          —— 免费、免注册、无 token
@@ -13,15 +13,19 @@ ntfy 两种服务器共用一套代码：
 区别只在 URL 和可选的 token，代码不用改。
 
 优先级映射：严重=5（强制响铃）、警告=4、其余=3。手机端按优先级选铃声/震动。
-合规：所有通道都只发 build_text() 拼的文字，截图路径 shot 一律不进 payload。
+合规：所有通道只发固定类别、匿名编号、时间和级别，不转发本地任务名或告警详情。
 
 不发代理：单位内网的 webhook 走本地代理必然失败，所以显式用空 ProxyHandler。
 公网 ntfy.sh 实测直连 ~2s、走本机代理 ~10s，禁代理反而更快，故统一处理。
 发送放在独立线程 + 队列里，网络卡住也不会阻塞判据与界面。
 """
 
+import hashlib
+import http.client
+import ipaddress
 import json
 import queue
+import re
 import threading
 import time
 import urllib.error
@@ -29,124 +33,221 @@ import urllib.parse
 import urllib.request
 
 
-def build_text(event, host='AGC 盯屏守护'):
-    """拼一条适合发到群里的中文消息。"""
-    return ('【%s】%s\n时间：%s\n任务：%s\n级别：%s\n说明：%s'
-            % (host, event.get('level', '报警'), event.get('time', ''),
-               event.get('task', '-'), event.get('kind', ''), event.get('text', '')))
-
-
 # ntfy 优先级：数字越大越打扰。5 可绕过静音强制响铃，值班告警要这个。
 _NTFY_PRIORITY = {'严重': 5, '警告': 4, '测试': 3}
+_CATEGORIES = {'freeze': '卡死监测', 'state': '状态监测', 'text': '文字监测',
+               'device': '采集监测', 'test': '通知测试'}
+
+
+def _outbound_fields(event):
+    """所有协议共用同一份白名单，标题和结构化字段也不读本地文案。"""
+    level = str(event.get('level'))
+    if level not in _NTFY_PRIORITY:
+        level = '报警'
+    category = _CATEGORIES.get(str(event.get('kind')), '监测异常')
+    # 只认 next_task_id 生成的短编号；导入配置的自定义 ID 不能直接外发。
+    number = re.fullmatch(r't([1-9][0-9]{0,5})', str(event.get('task_id')))
+    task = '任务 ' + number.group(1) if number else '本机监测'
+    stamp = str(event.get('time'))
+    if not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]', stamp):
+        stamp = time.strftime('%H:%M:%S')
+    text = '【AGC 盯屏守护】%s\n时间：%s\n%s · %s' % (
+        level, stamp, task, category)
+    return {'text': text, 'level': level, 'task': task, 'time': stamp}
+
+
+def build_text(event):
+    return _outbound_fields(event)['text']
 
 
 def normalize_url(url):
-    """把填进来的地址规整成能发出去的样子。
-
-    现场踩过两种写法，以前都是**静默失败**（手机上一直收不到、界面上没动静）：
-        ntfy.sh/agc-xxxx    少了协议 —— urllib 抛 unknown url type
-        ps://ntfy.sh/agc-xx 协议被吃掉/写坏 —— 同上
-    后者只要 `://` 后面那截像个主机名，就按 https 补回来（粘贴时最容易丢字符）。
-    """
-    u = ''.join(str(url or '').split())      # 去掉空白与换行
-    if not u:
-        return ''
+    """仅修正现场已知的缺协议、ps:// 粘贴错误，不猜其他协议。"""
+    u = str(url or '').strip()
     if u.startswith('//'):
         return 'https:' + u
-    if '://' not in u:
-        return 'https://' + u.lstrip('/')
-    scheme, rest = u.split('://', 1)
-    if scheme.lower() in ('http', 'https'):
-        return u
-    if rest and '.' in rest.split('/')[0]:
-        return 'https://' + rest
-    return u
+    if u[:5].lower() == 'ps://':
+        return 'https://' + u[5:]
+    return 'https://' + u if u and '://' not in u else u
 
 
-def check_url(url, kind=''):
-    """地址能不能用。返回 (是否可用, 说明)。留空算可用（=不发外部通知）。"""
+_PUBLIC_HOSTS = {'wecom': 'qyapi.weixin.qq.com', 'dingtalk': 'oapi.dingtalk.com',
+                 'ntfy': 'ntfy.sh'}
+_TOPIC = re.compile(r'[A-Za-z0-9_-]{1,64}')
+
+
+def check_url(url, kind='', token=''):
+    """语法和协议检查；自建服务还须在设置中确认本次目的地址。"""
     u = normalize_url(url)
     if not u:
         return True, ''
-    p = urllib.parse.urlsplit(u)
+    if kind and kind not in (*_PUBLIC_HOSTS, 'generic'):
+        return False, '请选择支持的通知类型'
+    if not u.isascii() or re.search(r'[\x00-\x20\x7f\\#]', u):
+        return False, '地址不能包含空格、控制字符、反斜杠或片段，请核对编码'
+    try:
+        p = urllib.parse.urlsplit(u)
+        host, port = p.hostname, p.port
+    except ValueError:
+        return False, '服务器地址或端口格式错误'
     if p.scheme not in ('http', 'https'):
         return False, '地址要以 http:// 或 https:// 开头'
-    if not p.netloc:
-        return False, '地址缺少服务器名'
-    host = p.netloc.lower()
-    parts = [x for x in p.path.split('/') if x]
-    if 'ntfy' in host and kind and kind != 'ntfy':
+    if not host or p.username is not None or port == 0 or p.netloc.endswith(':'):
+        return False, '请检查服务器名和端口（1–65535），地址里不能放账号密码'
+    private = False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.split('.')
+        if (len(host) > 253 or host == 'localhost' or host.endswith('.localhost')
+                or all(re.fullmatch(r'0x[0-9a-f]+|[0-9]+', label) for label in labels)
+                or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+                       for label in labels)):
+            return False, '请填写有效的服务器域名或 IP 地址，不支持本机地址'
+    else:
+        if (ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_unspecified
+                or ip.is_reserved or '%' in host or getattr(ip, 'ipv4_mapped', None)):
+            return False, '不允许向本机、链路或特殊地址发送通知'
+        private = ip.is_private
+    if p.scheme != 'https' and not (private and kind == 'generic' and not token and not p.query):
+        return False, '请使用 HTTPS；仅无密钥的自定义内网 IP 接口可使用 HTTP'
+    if host == 'ntfy.sh' and kind and kind != 'ntfy':
         return False, '这是 ntfy 主题地址，接口类型要选「ntfy 手机推送（免费）」'
-    if kind == 'ntfy' and not parts:
-        return False, 'ntfy 地址要带 topic，例如 https://ntfy.sh/agc-xxxx'
+    if kind == 'ntfy' and (not p.path.startswith('/') or '?' in u
+                           or not _TOPIC.fullmatch(p.path[1:].removesuffix('/'))):
+        return False, 'ntfy 地址只能有一个主题名（字母、数字、短横线、下划线）'
+    if token and (kind != 'ntfy' or not re.fullmatch(r'[!-~]+', token)):
+        return False, '仅 ntfy 可使用令牌，请检查令牌格式'
     return True, ''
 
 
-def _ntfy_payload(event):
-    """把告警事件转成 ntfy 的 JSON body。
+def approval_key(url, kind):
+    """授权绑定到类型和完整地址，不在授权字段中另存带密钥的 URL。"""
+    return hashlib.sha256((kind + '\n' + normalize_url(url)).encode('utf-8')).hexdigest()
 
-    标题/正文都走 JSON（UTF-8），不走 HTTP 头——urllib 的 header 只认
-    latin-1，塞中文会 UnicodeEncodeError 直接抛异常，告警就发不出去了。
-    """
-    level = event.get('level', '报警')
+
+def check_target(url, kind, token='', approved=''):
+    ok, why = check_url(url, kind, token)
+    if not ok or not url:
+        return ok, why
+    p = urllib.parse.urlsplit(normalize_url(url))
+    if p.hostname == _PUBLIC_HOSTS.get(kind) and p.port in (None, 443):
+        return True, ''
+    if approved != approval_key(url, kind):
+        return False, '请在设置的通知页核对并确认自建服务地址'
+    return True, ''
+
+
+def looks_ntfy(url):
+    try:
+        return urllib.parse.urlsplit(normalize_url(url)).hostname == 'ntfy.sh'
+    except ValueError:
+        return False
+
+
+def ntfy_topic(url):
+    return _split_ntfy_url(normalize_url(url))[1] if check_url(url, 'ntfy')[0] else ''
+
+
+def _split_ntfy_url(url):
+    u = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((u.scheme, u.netloc, '/', '', '')), u.path.strip('/')
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _ntfy_payload(event):
+    fields = _outbound_fields(event)
+    level = fields['level']
     return {
-        'topic': '',  # 由 _post_ntfy 从 URL 拆出后填入
-        'title': 'AGC 盯屏守护 · %s · %s' % (level, event.get('task', '-')),
-        'message': build_text(event),
+        'topic': '',
+        'title': 'AGC 盯屏守护 · %s · %s' % (level, fields['task']),
+        'message': fields['text'],
         'priority': _NTFY_PRIORITY.get(level, 3),
         'tags': ['rotating_light'] if level == '严重' else ['warning'],
     }
 
 
-def looks_ntfy(url):
-    """地址看起来是不是 ntfy 主题（公共实例，或自建域名里带 ntfy）。
-
-    用来兜一个现场高频错误：地址填了 ntfy 主题、接口类型还留着"企业微信"，
-    发出去的是企微报文，ntfy 直接 400，手机一条也收不到。
-    """
-    try:
-        p = urllib.parse.urlsplit(normalize_url(url))
-    except Exception:
-        return False
-    return 'ntfy' in (p.netloc or '').lower()
-
-
 class WebhookChannel(object):
-    def __init__(self, url='', kind='wecom', timeout=6.0, token=''):
-        self.url = normalize_url(url)
-        self.kind = kind or 'wecom'
+    def __init__(self, url='', kind='wecom', timeout=6.0, token='', approved=''):
         self.timeout = timeout
-        self.token = (token or '').strip()
-        self._q = queue.Queue(maxsize=64)
+        self._q = queue.PriorityQueue(maxsize=64)
         self._thread = None
         self._lock = threading.Lock()
+        self._closed = False
+        self._generation = 0
+        self._config = None
         self.last_error = ''
-        self.sent = 0
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.sent = self.accepted = self.failed = self.rejected = 0
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        self.set_config(url, kind, token, approved)
 
-    # ------------------------------------------------------------------
-    def set_config(self, url, kind, token=''):
-        self.url = normalize_url(url)
-        self.kind = kind or 'wecom'
-        self.token = (token or '').strip()
+    @property
+    def url(self):
+        return self._config[0]
+
+    @property
+    def kind(self):
+        return self._config[1]
 
     def enabled(self):
         return bool(self.url)
 
-    def _payload(self, event):
-        text = build_text(event)
-        if self.kind in ('wecom', 'dingtalk'):
-            return {'msgtype': 'text', 'text': {'content': text}}
-        return {'text': text, 'level': event.get('level', ''),
-                'task': event.get('task', ''), 'time': event.get('time', '')}
+    def stats(self):
+        with self._lock:
+            return dict(sent=self.sent, accepted=self.accepted, failed=self.failed,
+                        rejected=self.rejected, last_error=self.last_error,
+                        pending=self.accepted - self.sent - self.failed)
+
+    def _discard_waiting(self, reason):
+        count = 0
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+            count += 1
+        if count:
+            self.failed += count
+            self.last_error = '%s，取消 %d 条待发通知' % (reason, count)
+
+    def set_config(self, url, kind, token='', approved=''):
+        config = (normalize_url(url), kind or 'wecom', (token or '').strip(), approved)
+        with self._lock:
+            if self._config == config:
+                return
+            self._config = config
+            self._generation += 1
+            ok, why = check_target(*config)
+            if not ok:
+                self.last_error = why
+            self._discard_waiting('通知设置已更改')
 
     def send(self, event):
-        if not self.enabled():
-            return False
-        try:
-            self._q.put_nowait(dict(event))
-        except queue.Full:
-            pass
+        with self._lock:
+            if not self.enabled():
+                return False
+            ok, why = check_target(*self._config)
+            repeat = bool(event.get('repeat'))
+            if self._closed:
+                why = '通知通道正在关闭'
+            elif ok and repeat and self._q.qsize() >= 56:
+                why = '通知队列繁忙，已为首报预留位置'
+            elif ok:
+                # 同级按入队序号稳定排序；队列里不保存令牌、原文或图片。
+                data = {k: event.get(k) for k in ('level', 'kind', 'task_id', 'time')}
+                item = (repeat, self.accepted, self._generation, time.monotonic(), data)
+                try:
+                    self._q.put_nowait(item)
+                    self.accepted += 1
+                except queue.Full:
+                    why = '通知队列已满，请检查网络'
+            if why:
+                self.rejected += 1
+                self.last_error = why
+                return False
         self._ensure_thread()
         return True
 
@@ -154,91 +255,96 @@ class WebhookChannel(object):
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
-            self._thread = threading.Thread(target=self._loop, name='webhook')
-            self._thread.daemon = True
+            self._thread = threading.Thread(target=self._loop, name='webhook', daemon=True)
             self._thread.start()
 
     def _loop(self):
         while True:
             try:
-                event = self._q.get(timeout=5.0)
+                item = self._q.get(timeout=0.2)
             except queue.Empty:
                 with self._lock:
                     if self._q.empty():
                         self._thread = None
                         return
                 continue
-            self._post(event)
+            self._post(item)
 
-    def _post(self, event):
-        if self.kind == 'ntfy':
-            self._post_ntfy(event)
-            return
-        body = json.dumps(self._payload(event), ensure_ascii=False).encode('utf-8')
-        req = urllib.request.Request(
-            self.url, data=body, method='POST',
-            headers={'Content-Type': 'application/json; charset=utf-8'})
+    def stop(self, timeout=0.3):
+        """停止接收，给在途请求有限时间，返回退出时仍未确认的条数。"""
+        with self._lock:
+            self._closed = True
+            thread = self._thread
+        if thread is not None:
+            thread.join(timeout=max(0.0, timeout))
+        with self._lock:
+            pending = self.accepted - self.sent - self.failed
+            self._discard_waiting('程序退出')
+            return pending
+
+    def _post(self, item):
+        _, _, generation, queued, event = item
+        with self._lock:
+            config = self._config
+            if generation != self._generation:
+                self.failed += 1
+                self.last_error = '通知设置已更改，旧通知未发送'
+                return
         try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
-                resp.read()
-            self.sent += 1
-            self.last_error = ''
-        except (urllib.error.URLError, urllib.error.HTTPError, OSError) as exc:
-            self.last_error = '%s %s' % (time.strftime('%H:%M:%S'), exc)
+            if time.monotonic() - queued > 90:
+                error = '通知等待超过 90 秒，已取消'
+            else:
+                error = self._deliver(config, event)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            error = '通知服务拒绝请求（HTTP %d）' % exc.code
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
+            error = '无法连接通知服务，请检查网络和服务器状态'
+        except Exception:
+            # 单条构造、编码或第三方回执异常不能中断后续通知，也不能回显地址。
+            error = '通知请求或回执异常，请核对接口设置'
+        with self._lock:
+            if error:
+                self.failed += 1
+                self.last_error = error
+            else:
+                self.sent += 1
 
-    def _post_ntfy(self, event):
-        """ntfy JSON 发布：POST 到服务器根地址，topic 放 body。
-
-        用户填的是完整 topic 地址（如 https://ntfy.sh/abc），这里自动拆成
-        "根地址 + topic"。自建私服开了认证时带 Bearer；公共实例 token 为空
-        就不带，两种服务器共用此方法。
-        """
-        base, topic = _split_ntfy_url(self.url)
-        if not topic:
-            self.last_error = '%s ntfy 地址缺少 topic' % time.strftime('%H:%M:%S')
-            return
-        payload = _ntfy_payload(event)
-        payload['topic'] = topic
-        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    def _deliver(self, config, event):
+        url, kind, token, _ = config
+        ok, why = check_target(*config)
+        if not ok:
+            return why
         headers = {'Content-Type': 'application/json; charset=utf-8'}
-        if self.token:
-            headers['Authorization'] = 'Bearer ' + self.token
-        req = urllib.request.Request(base, data=body, method='POST',
-                                     headers=headers)
-        try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
-                resp.read()
-            self.sent += 1
-            self.last_error = ''
-        except (urllib.error.URLError, urllib.error.HTTPError, OSError,
-                UnicodeError, ValueError) as exc:
-            self.last_error = '%s %s' % (time.strftime('%H:%M:%S'), exc)
-
-
-def ntfy_topic(url):
-    """只取 topic 名（手机 App 里要订阅的那串字符）。
-
-    现场最容易错的地方不在软件，而在手机：手敲 topic 时把 test 打成 text
-    这种，服务器上两边的消息各自都在、谁都看不出错——所以界面要能把主题名
-    直接复制出来粘过去，而不是让人照着截图敲。
-    """
-    try:
-        return _split_ntfy_url(normalize_url(url))[1]
-    except Exception:
+        if kind == 'ntfy':
+            url, topic = _split_ntfy_url(url)
+            payload = _ntfy_payload(event)
+            payload['topic'] = topic
+            if token:
+                headers['Authorization'] = 'Bearer ' + token
+        elif kind in ('wecom', 'dingtalk'):
+            payload = {'msgtype': 'text', 'text': {'content': build_text(event)}}
+        else:
+            payload = _outbound_fields(event)
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        req = urllib.request.Request(url, data=body, method='POST', headers=headers)
+        with self._opener.open(req, timeout=self.timeout) as resp:
+            if not 200 <= resp.getcode() < 300:
+                return '通知服务未受理，请核对接口地址'
+            data = resp.read(65537)
+        if len(data) > 65536:
+            return '通知服务回执过长，请核对接口地址'
+        if kind == 'generic':
+            return ''
+        reply = json.loads(data)
+        if not isinstance(reply, dict):
+            return '通知服务未返回有效回执'
+        if kind == 'ntfy':
+            if reply.get('event') != 'message' or reply.get('topic') != topic:
+                return 'ntfy 未确认目标主题，请核对通知设置'
+        elif reply.get('errcode') != 0:
+            return '群机器人未接受通知，请核对地址和群设置'
         return ''
-
-
-def _split_ntfy_url(url):
-    """从 'https://host:port/topic' 拆出 (根地址, topic)。
-
-    只取路径第一段当 topic，多余层级忽略；没有路径则 topic 为空（发不出去，
-    由调用方报错）。查索引时 path 里可能带尾部斜杠，统一剥掉。
-    """
-    u = urllib.parse.urlsplit(url.strip())
-    parts = [p for p in u.path.split('/') if p]
-    topic = urllib.parse.unquote(parts[0]) if parts else ''
-    base = urllib.parse.urlunsplit((u.scheme, u.netloc, '/', '', ''))
-    return base, topic
 
 
 class Notifier(object):
@@ -269,7 +375,7 @@ class Notifier(object):
         self.tray = bool(n.get('tray', True))
         self.repeat_push = bool(n.get('repeat_push', False))
         self.webhook.set_config(n.get('webhook', ''), n.get('webhook_kind', 'wecom'),
-                                n.get('ntfy_token', ''))
+                                n.get('ntfy_token', ''), n.get('approved', ''))
 
     def notify(self, event):
         """只负责"发出去"；界面内的弹窗、声音、托盘由 MainWindow 处理。"""

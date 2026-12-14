@@ -11,6 +11,9 @@
 import copy
 import os
 import time
+import weakref
+from collections import deque
+from itertools import islice
 
 import cv2
 import numpy as np
@@ -26,6 +29,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                                QSystemTrayIcon, QTableWidget, QTableWidgetItem,
                                QToolButton, QVBoxLayout, QWidget)
 
+from .. import evidence
+from ..alarm import ledger
 from ..alarm.notify import Notifier
 from ..config import (CHECK_ORDER, FREEZE_MIN_D, KIND_FREEZE, KIND_NAMES,
                       KIND_STATE, KIND_TEXT, SCOPE_DESK, SCOPE_VIDEO,
@@ -36,17 +41,18 @@ from ..config import (CHECK_ORDER, FREEZE_MIN_D, KIND_FREEZE, KIND_NAMES,
                       task_by_id, task_scope, tasks_of, validate)
 from ..source import create_source
 from ..source.replay import ReplaySource
-from ..store import EventStore
-from . import (CHECK_SHORT, KIND_COLORS, KIND_LABELS, LEVEL_STYLE, QSS,
-               state_style)
+from ..store import EventStore, clock_reference
+from . import (CHECK_SHORT, KIND_LABELS, LEVEL_STYLE, QSS, badge_style,
+               verdict_style)
 from .alarm_dialog import AlarmDialog
-from .icon import app_icon, tray_icon
+from .icon import app_icon, tool_icon, tray_icon
 from .imaging import AspectBox
 from .prefetch import FramePrefetch, supports as can_prefetch
 from .preview import PreviewWidget
 from .region_wall import RegionWall
 from .screen_frame import ScreenFrames
 from .selfhide import SelfHider, supported as hide_supported
+from .widgets import ElidedLabel
 from .settings_dialog import SettingsDialog
 from .shots_dialog import ShotsDialog
 from .side_panel import SidePanel
@@ -55,6 +61,34 @@ from .task_row import TaskRow
 from .test_dialog import TestDialog
 from .worker import MonitorWorker, to_qimage
 from .zoom_wall import ZoomWall
+
+
+def _screen_target(sc):
+    if sc.get('mode') == 'window':
+        return ('window', sc.get('hwnd'), sc.get('pid'), sc.get('title'))
+    return ('display', sc.get('index'))
+
+
+def _capture_key(src):
+    kind = src['type']
+    params = src[kind]
+    if kind == 'screen':
+        return kind, _screen_target(params), params['mode'], params['interval']
+    return kind, params
+
+
+def _disable_moved_tasks(cfg, old_screen):
+    screen = cfg['source']['screen']
+    moved = _screen_target(screen) != _screen_target(old_screen)
+    display_changed = screen['index'] != old_screen['index']
+    count = 0
+    for task in tasks_of(cfg, SCOPE_DESK):
+        invalid = display_changed if task.get('region') else moved
+        if invalid and task.get('enabled', True):
+            task['enabled'] = False
+            count += 1
+    return count
+
 
 # 日志表列。模式不单独占一列：这一栏只有 300 多像素宽，多一列就会把
 # "说明"压成"状…"。改成把模式写成任务列的前缀（"桌面 · AGC 主画面"），
@@ -65,6 +99,10 @@ SCOPE_TEXT = {SCOPE_VIDEO: '视频', SCOPE_DESK: '桌面'}
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CFG_PATH = os.path.join(ROOT, 'agc_config.json')
+
+
+class ConfigLoadError(ValueError):
+    """不能安全载入现场配置，禁止启动监测或回写默认值。"""
 
 
 class MainWindow(QMainWindow):
@@ -78,6 +116,9 @@ class MainWindow(QMainWindow):
 
         self.cfg = self._load_cfg()
         self.worker = None
+        self._stopping = self._exiting = False
+        self._worker_events = deque()
+        self._source_offline = False
         self.source = None
         self.rows = {}
         self.history = {}
@@ -97,13 +138,14 @@ class MainWindow(QMainWindow):
         self.alarm_dlg = AlarmDialog()
         self.alarm_dlg.confirmed.connect(self._on_alarm_acked)
         self.alarm_dlg.showHistory.connect(self._focus_pending)
-        self._acked = set()      # (task_id, kind, level)：已确认且异常还没恢复
-        # 当日未确认的告警：key -> {'ev': 事件, 'n': 次数, 'state': 待确认/已恢复}
-        # 只在内存里，重启后按今天的日志重建（日志里能看到"值班已确认"留痕）
+        self._acked = set()      # 已确认但未恢复的轮次，不再重复弹窗
         self._pending = {}
+        self._recent = deque(maxlen=500)   # 显示上限与未确认清单相互独立
+        self._log_incomplete = False
         self._judge_rows = {}     # task_id -> 判定播报表里的行号
         self._test_dlg = None
         self._shots_dlg = None
+        self._storage_clock = clock_reference()  # 保存设置更换目录时也不能重置校时保护
         self.event_store = self._make_store()
         self._ready = False       # 界面构造期间的控件回调不落盘
 
@@ -125,7 +167,6 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._build_tray()
-        self._ready = True
         self._sized_once = False
         self._restore_view()      # 恢复上次停在哪一页、任务列表收没收
         self.refresh_tasks()
@@ -134,11 +175,17 @@ class MainWindow(QMainWindow):
             self.select_task(mine[0]['id'])
         self._refresh_badge()
         self._load_today_log()
+        # 不随监测启停，缩到托盘且整日无事件也检查日切。首轮让出窗口构造。
+        self._maintenance_timer = QTimer(self)
+        self._maintenance_timer.setSingleShot(True)
+        self._maintenance_timer.timeout.connect(self._maintain_store)
+        self._maintenance_timer.start(0)
         self._refresh_capture_panel()
         # 恢复上次的锁定状态：锁是"我现在不要改它"，重启不该悄悄解开。
         # quiet=True：启动时别弹"已锁定"的提示，安静恢复就好。
         self._apply_lock(bool((self.cfg.get('window') or {}).get('locked', False)),
                          persist=False, quiet=True)
+        self._ready = True        # 恢复视图和锁定状态时也不能触发偏好保存
         # 分隔器的初值要等 QSS 生效、布局跑完一遍才算得准，推到第一拍再定。
         QTimer.singleShot(0, self._apply_metrics)
         # 视频类采集方式一进界面就先抓一帧：先看到画面，才谈得上框选任务。
@@ -148,7 +195,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _make_store(self):
         st = self.cfg.get('store') or {}
-        return EventStore(ROOT,
+        return EventStore(ROOT, clock=self._storage_clock,
                           log_dir=st.get('log_dir', 'logs'),
                           keep_days=int(st.get('keep_days', 30) or 30),
                           snap_dir=st.get('dir', 'events'))
@@ -181,18 +228,28 @@ class MainWindow(QMainWindow):
         existed = os.path.exists(self.cfg_path)
         try:
             cfg = load_config(self.cfg_path)
-        except Exception:
-            cfg = load_config(os.path.join(ROOT, '__not_exist__.json'))
-        if not existed:
-            save_config(cfg, self.cfg_path)
+            if not existed:
+                save_config(cfg, self.cfg_path)
+        except (OSError, ValueError) as exc:
+            raise ConfigLoadError(
+                '无法载入配置，监测未启动，原文件未被覆盖。\n%s\n%s\n\n'
+                '请检查文件占用、目录权限和磁盘空间。若配置损坏，请保留原件并联系维护人员。'
+                '如同目录有 %s.bak 备份，请先核对再恢复，修复后重启。'
+                % (self.cfg_path, exc, os.path.basename(self.cfg_path))) from exc
         return cfg
 
     def _save_cfg(self):
-        ok, errors = validate(self.cfg)
-        if not ok:
-            QMessageBox.warning(self, '配置不合法', '\n'.join(errors))
+        try:
+            ok, errors = validate(self.cfg)
+            if not ok:
+                QMessageBox.warning(self, '配置不合法', '\n'.join(errors))
+                return False
+            save_config(self.cfg, self.cfg_path)
+        except (OSError, ValueError, TypeError) as exc:
+            QMessageBox.warning(self, '配置未保存',
+                                '原文件未被覆盖。请检查配置、文件占用、目录权限和磁盘空间后重试。'
+                                '\n%s\n%s' % (self.cfg_path, exc))
             return False
-        save_config(self.cfg, self.cfg_path)
         return True
 
     def _push_config(self):
@@ -218,17 +275,17 @@ class MainWindow(QMainWindow):
         tb.setMovable(False)
         tb.setIconSize(QSize(16, 16))
 
-        self.btn_start = QPushButton('开始监测')
+        self.btn_start = QPushButton(tool_icon('play'), '开始监测')
         self.btn_start.setObjectName('primary')
         self.btn_start.clicked.connect(self.start)
         tb.addWidget(self.btn_start)
 
-        self.btn_stop = QPushButton('停止')
+        self.btn_stop = QPushButton(tool_icon('square'), '停止')
         self.btn_stop.clicked.connect(self.stop)
         self.btn_stop.setEnabled(False)
         tb.addWidget(self.btn_stop)
 
-        tb.addWidget(self._toolbar_gap())
+        tb.addSeparator()
 
         self.btn_all_on = QPushButton('全部启用')
         self.btn_all_on.clicked.connect(lambda: self._set_all_enabled(True))
@@ -238,22 +295,25 @@ class MainWindow(QMainWindow):
         self.btn_all_off.clicked.connect(lambda: self._set_all_enabled(False))
         tb.addWidget(self.btn_all_off)
 
-        tb.addWidget(self._toolbar_gap())
+        tb.addSeparator()
 
-        self.btn_test = QPushButton('测试台')
+        self.btn_test = QPushButton(tool_icon('flask-conical'), '测试台')
         self.btn_test.setToolTip('用内置模拟画面验证判据，不影响正式监测')
         self.btn_test.clicked.connect(self.open_testbench)
         tb.addWidget(self.btn_test)
 
-        self.btn_shots = QPushButton('报警截图')
+        self.btn_shots = QPushButton(tool_icon('images'), '报警截图')
         self.btn_shots.setToolTip('查看、打开或删除报警现场截图')
         self.btn_shots.clicked.connect(self.open_shots)
         tb.addWidget(self.btn_shots)
 
-        self.btn_settings = QPushButton('设置')
+        self.btn_settings = QPushButton(tool_icon('settings-2'), '设置')
         self.btn_settings.setToolTip('采集来源、判据参数、通知、系统（全局）')
         self.btn_settings.clicked.connect(self.open_settings)
         tb.addWidget(self.btn_settings)
+        self._compact_tools = (self.btn_test, self.btn_shots, self.btn_settings)
+        for btn in self._compact_tools:
+            btn.setAccessibleName(btn.text())
 
         # 桌面上的虚线边框：只在"多块区域"模式里存在（别的模式的框是软件里
         # 画的，不在桌面上）。它原来是侧栏"采集"里的一个勾选框，侧栏一收就
@@ -270,7 +330,7 @@ class MainWindow(QMainWindow):
         # 锁定：值班时最怕"手一抖"——拖一下边框、误拖空白处、右键删一块，
         # 盯了几天的区域配置就变了。锁上之后位置与大小都改不了（所有模式通用），
         # 要改再点一下解锁。状态落盘，重启后保持上次的选择。
-        self.btn_lock = QPushButton('锁定')
+        self.btn_lock = QPushButton(tool_icon('lock-keyhole'), '锁定')
         self.btn_lock.setObjectName('flat')
         self.btn_lock.setCheckable(True)
         self.btn_lock.setToolTip('锁定所有区域的位置与大小：'
@@ -282,7 +342,8 @@ class MainWindow(QMainWindow):
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tb.addWidget(spacer)
 
-        self.btn_panel = QPushButton('侧栏')
+        self.btn_panel = QPushButton(tool_icon('panel-right'), '')
+        self.btn_panel.setAccessibleName('显示或收起侧栏')
         self.btn_panel.setCheckable(True)
         self.btn_panel.setChecked(True)
         self.btn_panel.setObjectName('flat')
@@ -290,7 +351,8 @@ class MainWindow(QMainWindow):
         self.btn_panel.toggled.connect(self._set_panel_visible)
         tb.addWidget(self.btn_panel)
 
-        self.btn_hide_tasks = QPushButton('隐藏任务')
+        self.btn_hide_tasks = QPushButton(tool_icon('list-collapse'), '')
+        self.btn_hide_tasks.setAccessibleName('隐藏任务')
         self.btn_hide_tasks.setObjectName('flat')
         self.btn_hide_tasks.setCheckable(True)
         self.btn_hide_tasks.setToolTip('收起任务列表，画面自动占满（Ctrl+H）')
@@ -300,8 +362,7 @@ class MainWindow(QMainWindow):
         self.act_hide_tasks = tb.addWidget(self.btn_hide_tasks)
 
         self.badge = QLabel('● 未运行')
-        self.badge.setStyleSheet('background:#F0F1F3;color:#6B7280;'
-                                 'border-radius:13px;padding:6px 14px;')
+        self.badge.setObjectName('runState')
         tb.addWidget(self.badge)
 
         central = QWidget()
@@ -332,16 +393,21 @@ class MainWindow(QMainWindow):
         self._sc_space.setContext(Qt.ApplicationShortcut)
 
         self.status_left = QLabel('状态：未开始')
+        self.status_left.setIndent(8)
         self.status_right = QLabel('采集：—')
+        self.status_right.setIndent(8)
         # 外部通知（手机/群机器人）的实际发送结果。以前发失败只写在通知模块的
         # 一个变量里，界面上什么都看不到：现场"手机一直没响"，却查不出是地址
         # 填错、类型选错还是网络不通。这里常驻一行，失败就变红并在日志留痕。
         self.status_notify = QLabel('')
         self.status_notify.setToolTip('外部通知的发送情况（点「设置 → 通知」配置）')
         self.statusBar().addWidget(self.status_left)
+        self.status_maintenance = QLabel()
+        self.status_maintenance.setStyleSheet('color:#B3261E;')
+        self.statusBar().addPermanentWidget(self.status_maintenance)
         self.statusBar().addPermanentWidget(self.status_notify)
         self.statusBar().addPermanentWidget(self.status_right)
-        self._notify_seen = (0, '')      # (已发送条数, 最近错误)：变化才提示
+        self._notify_seen = (0, '', 0)
         self._notify_warn_ts = 0.0
         self._notify_timer = QTimer(self)
         self._notify_timer.setInterval(3000)
@@ -355,7 +421,7 @@ class MainWindow(QMainWindow):
         wh = self.notifier.webhook
         if not wh.enabled():
             self.status_notify.setText('外部通知：未配置')
-            self.status_notify.setStyleSheet('color:#8A8F98;')
+            self.status_notify.setStyleSheet('color:#52677A;')
         elif wh.last_error:
             self.status_notify.setText('外部通知：失败（%s）' % wh.last_error[:46])
             self.status_notify.setStyleSheet('color:#D24B4A;font-weight:600;')
@@ -373,20 +439,22 @@ class MainWindow(QMainWindow):
         """
         try:
             wh = self.notifier.webhook
-            now = (int(wh.sent), wh.last_error or '')
+            stats = wh.stats()
+            now = (stats['sent'], stats['last_error'], stats['failed'] + stats['rejected'])
             if now == self._notify_seen:
                 return
-            old_err = self._notify_seen[1]
+            old_err, old_count = self._notify_seen[1:]
             self._notify_seen = now
             self._refresh_notify_status()
-            if now[1] and now[1] != old_err and time.time() - self._notify_warn_ts > 60:
-                self._notify_warn_ts = time.time()
-                text = '外部通知发送失败：%s（设置 → 通知 里核对地址/接口类型）' % now[1]
+            if now[2] > old_count or (now[1] and now[1] != old_err):
+                text = '外部通知失败或未入队共 %d 条：%s，请核对通知设置' % (now[2], now[1])
                 self._record({'time': time.strftime('%H:%M:%S'), 'level': '警告',
                               'task': '外部通知', 'shot': '', 'text': text[:180]})
-                self._banner(text[:150], warn=True)
-        except Exception:
-            pass
+                if time.monotonic() - self._notify_warn_ts > 60:
+                    self._notify_warn_ts = time.monotonic()
+                    self._banner(text[:150], warn=True)
+        except OSError:
+            self.status_notify.setText('通知状态记录失败，请检查日志目录')
 
     def _desk_region_rects(self):
         """桌面采集区域在屏幕上的实际矩形（全局坐标）。
@@ -420,12 +488,6 @@ class MainWindow(QMainWindow):
             return out
         except Exception:
             return []
-
-    @staticmethod
-    def _toolbar_gap():
-        sep = QWidget()
-        sep.setFixedWidth(10)
-        return sep
 
     def _build_page(self):
         """主页面：任务清单 + 画面（右侧接设置面板）+ 底部三栏。
@@ -475,9 +537,9 @@ class MainWindow(QMainWindow):
             w.setMinimumHeight(96)
             w.setMinimumWidth(mw)
             self.h_split.addWidget(w)
-        self.h_split.setStretchFactor(0, 38)
-        self.h_split.setStretchFactor(1, 32)
-        self.h_split.setStretchFactor(2, 30)
+        self.h_split.setStretchFactor(0, 42)
+        self.h_split.setStretchFactor(1, 36)
+        self.h_split.setStretchFactor(2, 22)
         return self.h_split
 
     # ------------------------------------------------------------------
@@ -518,6 +580,8 @@ class MainWindow(QMainWindow):
         # 16:9 舞台：整幅画面与分块放大都摆进同一个 16:9 的盒子里，居中、尽量大。
         # 盒子只吃"剩余空间"，所以任务清单一收起，画面立刻按 16:9 长大一圈。
         self.stage = AspectBox()
+        self.stage.setObjectName('monitorStage')
+        self.stage.setAttribute(Qt.WA_StyledBackground)
         self.stage.set_child(self.pic_stack)
 
         self.playbar = self._build_playbar()
@@ -577,45 +641,43 @@ class MainWindow(QMainWindow):
         """
         # ---- 选中任务 + 判定播报 ----
         left = QGroupBox('任务与判定')
+        left.setObjectName('section')
         left.setToolTip('每到判定时间点刷新一行；无异常也明确写"无异常"，只显示不落盘')
         ll = QVBoxLayout(left)
-        ll.setContentsMargins(8, 6, 8, 6)
+        ll.setContentsMargins(8, 2, 8, 6)
         ll.setSpacing(4)
 
         top = QHBoxLayout()
         top.setSpacing(6)
-        self.lbl_name = QLabel('—')
-        self.lbl_name.setStyleSheet('font-weight:600;color:#1F2430;')
+        self.lbl_name = ElidedLabel('—')
+        self.lbl_name.setObjectName('sectionTitle')
+        self.lbl_name.setMaximumWidth(100)
         self.lbl_kind = QLabel('')
         self.lbl_kind.setAlignment(Qt.AlignCenter)
         self.lbl_kind.setFixedHeight(20)
-        self.lbl_kind.setStyleSheet('color:#FFF;background:#8A8F98;'
-                                    'border-radius:10px;padding:0 8px;')
+        self.lbl_kind.setStyleSheet('color:#40576B;')
         self.lbl_state = QLabel('—')
         self.lbl_state.setAlignment(Qt.AlignCenter)
         self.lbl_state.setFixedHeight(20)
-        self.lbl_state.setStyleSheet('color:#FFF;background:#8A8F98;'
-                                     'border-radius:10px;padding:0 8px;')
-        top.addWidget(self.lbl_name)
+        self.lbl_state.setStyleSheet(badge_style())
+        top.addWidget(self.lbl_name, 2)
         top.addWidget(self.lbl_kind)
         top.addWidget(self.lbl_state)
 
         # 监测项摘要并在这同一行：单独占一行要多花 22 像素高度，而这一行只是
         # 复述"这块在监测什么"。这块面板要和底部另外两栏分宽度，只有四百多像素，
         # 所以按钮文案压到两个字（完整说法在 tooltip 里），把宽度留给摘要本身。
-        self.lbl_scope = QLabel('—')
-        self.lbl_scope.setWordWrap(False)
+        self.lbl_scope = ElidedLabel('—')
         self.lbl_scope.setObjectName('scopeSummary')
-        self.lbl_scope.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.lbl_scope.setMinimumWidth(110)
-        top.addWidget(self.lbl_scope, 1)
+        top.addWidget(self.lbl_scope, 3)
 
         self.btn_cfg_sel = QPushButton('配置')
         self.btn_cfg_sel.setObjectName('flat')
         self.btn_cfg_sel.setToolTip('打开这个任务的配置（双击画面上的区域也行）')
         self.btn_cfg_sel.clicked.connect(lambda: self.configure_task(self.selected))
         top.addWidget(self.btn_cfg_sel)
-        self.btn_locate = QPushButton('定位')
+        self.btn_locate = QPushButton(tool_icon('locate-fixed'), '')
+        self.btn_locate.setAccessibleName('定位任务')
         self.btn_locate.setObjectName('flat')
         self.btn_locate.setToolTip('在画面上高亮这块区域')
         self.btn_locate.clicked.connect(self._locate_selected)
@@ -625,22 +687,19 @@ class MainWindow(QMainWindow):
         self.tbl_judge = QTableWidget(0, 4)
         self.tbl_judge.setHorizontalHeaderLabels(['任务', '判据', '判定时刻', '结果'])
         self.tbl_judge.verticalHeader().setVisible(False)
+        self.tbl_judge.verticalHeader().setDefaultSectionSize(28)
         self.tbl_judge.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl_judge.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tbl_judge.setWordWrap(False)
         self.tbl_judge.setShowGrid(False)
         self.tbl_judge.setFocusPolicy(Qt.NoFocus)
         jh = self.tbl_judge.horizontalHeader()
-        jh.setSectionResizeMode(0, QHeaderView.Stretch)
+        jh.setSectionResizeMode(0, QHeaderView.Interactive)
+        self.tbl_judge.setColumnWidth(0, 90)
         jh.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         jh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         jh.setSectionResizeMode(3, QHeaderView.Stretch)
         jh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.tbl_judge.setStyleSheet(
-            'QTableWidget{background:#FFFFFF;border:1px solid #E5E7EB;'
-            'border-radius:6px;}'
-            'QHeaderView::section{background:#F5F6F8;border:0;'
-            'border-bottom:1px solid #E5E7EB;color:#6B7280;padding:2px 6px;}')
         self.tbl_judge.cellClicked.connect(self._on_judge_clicked)
         self.tbl_judge.setMinimumHeight(64)
         ll.addWidget(self.tbl_judge, 1)
@@ -654,8 +713,8 @@ class MainWindow(QMainWindow):
         self.bar.setStyleSheet('QProgressBar{background:#F0F1F3;border:0;border-radius:3px;}'
                                'QProgressBar::chunk{background:#2E9E5B;border-radius:3px;}')
         bottom.addWidget(self.bar, 1)
-        self.lbl_detail = QLabel('选择一行任务查看实时指标')
-        self.lbl_detail.setStyleSheet('color:#6B7280;')
+        self.lbl_detail = ElidedLabel('选择一行任务查看实时指标')
+        self.lbl_detail.setObjectName('hint')
         bottom.addWidget(self.lbl_detail, 2)
         ll.addLayout(bottom)
 
@@ -674,24 +733,26 @@ class MainWindow(QMainWindow):
         上读不出的数字，在这里能直接看；文字没变，也反过来印证画面停住了。
         """
         box = QGroupBox('区域文字')
+        box.setObjectName('section')
         box.setToolTip('卡死判据抽到的区域原文：读到什么就显示什么，只显示不落盘')
         rl = QVBoxLayout(box)
-        rl.setContentsMargins(8, 6, 8, 8)
+        rl.setContentsMargins(8, 2, 8, 8)
         rl.setSpacing(4)
-        self.lbl_text_meta = QLabel('等待采样…')
+        self.lbl_text_meta = ElidedLabel('等待采样…')
+        self.lbl_text_meta.setMinimumHeight(26)
         self.lbl_text_meta.setObjectName('hint')
         rl.addWidget(self.lbl_text_meta)
         self.txt_snapshot = QPlainTextEdit()
         self.txt_snapshot.setReadOnly(True)
         self.txt_snapshot.setPlaceholderText('勾上"同时抽取文字"后显示原文')
         self.txt_snapshot.setStyleSheet(
-            'QPlainTextEdit{background:#FFFFFF;border:1px solid #E5E7EB;'
-            'border-radius:6px;color:#1F2430;padding:4px 6px;}')
+            'QPlainTextEdit{background:#F8FAFC;border:1px solid #DCE4EB;'
+            'border-radius:3px;color:#172B3C;padding:4px 6px;}')
         rl.addWidget(self.txt_snapshot, 1)
         return box
 
     def _apply_metrics(self):
-        """给分隔器一个合理初值，并把任务清单的高度上限按窗口高度收紧。
+        """给分隔器一个合理初值。
 
         只在窗口第一次显示后跑一次（以及极少数需要重算的时候）：分隔器的尺寸
         一旦由用户拖过，就不该再被程序改回去，否则"能拖"等于白搭。
@@ -704,12 +765,14 @@ class MainWindow(QMainWindow):
         total = max(320, self.v_split.height())
         self.v_split.setSizes([max(200, total - bottom_h), bottom_h])
         w = max(480, self.h_split.width())
-        self.h_split.setSizes([int(w * 0.38), int(w * 0.32), int(w * 0.30)])
-        if getattr(self, 'task_box', None) is not None:
-            self.task_box.setMaximumHeight(max(96, min(168, int(h * 0.15))))
+        self.h_split.setSizes([int(w * 0.42), int(w * 0.36), int(w * 0.22)])
 
     def resizeEvent(self, ev):
         super(MainWindow, self).resizeEvent(ev)
+        # 窄窗给采集异常提示、运行时长留位，收起次要工具的文字但保留图标。
+        if getattr(self, '_ready', False):
+            for btn in self._compact_tools:
+                btn.setText('' if self.width() < 1120 else btn.accessibleName())
         if getattr(self, '_ready', False) and not getattr(self, '_sized_once', False):
             # 首次布局完成后定一次初值；之后交给用户拖。
             self._sized_once = True
@@ -795,7 +858,7 @@ class MainWindow(QMainWindow):
 
     def _set_tasks_hidden(self, on):
         self.task_box.setVisible(not on)
-        self.btn_hide_tasks.setText('显示任务' if on else '隐藏任务')
+        self.btn_hide_tasks.setAccessibleName('显示任务' if on else '隐藏任务')
         self.btn_hide_tasks.setToolTip(
             '监控画面已占满高度；再点一次恢复任务列表（Ctrl+H）' if on else
             '收起任务列表，监控画面自动占满剩余高度（Ctrl+H）')
@@ -829,23 +892,27 @@ class MainWindow(QMainWindow):
 
     def _build_task_box(self):
         box = QGroupBox('监控任务')
+        box.setObjectName('section')
         box.setToolTip('每个区域一行：可改名、可单独启停，双击行打开配置')
         lay = QVBoxLayout(box)
-        lay.setContentsMargins(8, 6, 8, 8)
+        lay.setContentsMargins(6, 2, 6, 6)
         lay.setSpacing(4)
 
         self.task_host = QWidget()
         self.task_lay = QVBoxLayout(self.task_host)
         self.task_lay.setContentsMargins(0, 0, 0, 0)
-        self.task_lay.setSpacing(4)
+        self.task_lay.setSpacing(0)
         self.task_lay.addStretch(1)
 
         self.task_area = QScrollArea()
         self.task_area.setWidgetResizable(True)
         self.task_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.task_area.setWidget(self.task_host)
-        self.task_area.setMaximumHeight(132)
-        self.task_area.setMinimumHeight(45)       # 按行数自动定高，见 _fit_task_area
+        self.task_host.setAutoFillBackground(False)
+        self.empty_tasks = QLabel('当前来源暂无监控任务')
+        self.empty_tasks.setObjectName('hint')
+        self.empty_tasks.setMargin(4)
+        lay.addWidget(self.empty_tasks)
         lay.addWidget(self.task_area)
         return box
 
@@ -1002,9 +1069,10 @@ class MainWindow(QMainWindow):
         确认会往日志里补一条"值班已确认：…"，重启后按日志能还原出未确认清单。
         """
         box = QGroupBox('告警与日志')
-        box.setToolTip('当日记录；未确认的会一直留在这里，直到点"确认"')
+        box.setObjectName('section')
+        box.setToolTip('最近记录；勾选“未确认”可查看留存日志中尚未确认的告警')
         lay = QVBoxLayout(box)
-        lay.setContentsMargins(8, 6, 8, 8)
+        lay.setContentsMargins(8, 2, 8, 8)
         lay.setSpacing(4)
 
         head = QHBoxLayout()
@@ -1055,6 +1123,8 @@ class MainWindow(QMainWindow):
         self.table.setHorizontalHeaderLabels(['时间', '级别', '任务', '说明',
                                               '确认'])
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(28)
+        self.table.setShowGrid(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setAlternatingRowColors(False)
@@ -1065,7 +1135,7 @@ class MainWindow(QMainWindow):
         # 任务列固定宽度而不是按内容撑开：一个"新区域（已改名）"就能把它撑到
         # 一百六七，把"说明"挤成三个字。超出省略，完整名字在 tooltip 里。
         hh.setSectionResizeMode(LOG_COL_TASK, QHeaderView.Interactive)
-        self.table.setColumnWidth(LOG_COL_TASK, 132)
+        self.table.setColumnWidth(LOG_COL_TASK, 114)
         self.table.setTextElideMode(Qt.ElideRight)
         hh.setSectionResizeMode(LOG_COL_TEXT, QHeaderView.Stretch)
         hh.setSectionResizeMode(LOG_COL_ACK, QHeaderView.ResizeToContents)
@@ -1152,6 +1222,8 @@ class MainWindow(QMainWindow):
         self.tiles.set_selected(self.selected)
         self._fit_task_area()
         self._reset_judge_rows()
+        if not self.rows:
+            self._sync_detail()
         self._refresh_badge()
         if getattr(self, '_ready', False) and getattr(self, 'panel', None) is not None:
             # 区域列表里显示的是任务名，改名后要跟着变
@@ -1177,8 +1249,13 @@ class MainWindow(QMainWindow):
         固定高度而不是让它参与布局抢夺——否则窗口一高，任务列表就跟着长高，
         空出来的地方全变成没用的留白，预览反而没变大。
         """
-        n = max(1, len(active_tasks(self.cfg)))
-        self.task_area.setFixedHeight(min(132, n * 38 + 2))
+        self.empty_tasks.setVisible(not self.rows)
+        self.task_area.setVisible(bool(self.rows))
+        if self.rows:
+            row = next(iter(self.rows.values()))
+            row.ensurePolished()
+            height = max(row.minimumHeight(), row.sizeHint().height())
+            self.task_area.setFixedHeight(min(3, len(self.rows)) * height)
 
     def _sync_row(self, tid):
         """把配置回填到某一行，并同步预览上的区域标签（不重建控件）。"""
@@ -1282,6 +1359,9 @@ class MainWindow(QMainWindow):
             self._refresh_badge()
 
     def _on_removed(self, tid):
+        if self._is_locked():
+            self._toast('区域已锁定：解锁后才能删除任务')
+            return
         t = self._task(tid)
         if not t:
             return
@@ -1364,6 +1444,8 @@ class MainWindow(QMainWindow):
         框选任务发生在"还没开始"的时候，没有画面就拖不出框，现场看到的就是
         "点框选新任务一直打不开"。
         """
+        if self._exiting or self._stopping or self.source is not None:
+            return False
         if self.worker is not None and self.worker.isRunning():
             return False
         if not can_prefetch(self.cfg):
@@ -1377,7 +1459,9 @@ class MainWindow(QMainWindow):
         self.preview.set_idle_text('正在取画面…')
         return True
 
-    def _on_prefetch(self, frame, err):
+    def _on_prefetch(self, generation, frame, err):
+        if generation != self._prefetch.generation:
+            return
         if frame is not None:
             self.on_frame(to_qimage(frame))
             if self._arm_after_prefetch:
@@ -1408,12 +1492,24 @@ class MainWindow(QMainWindow):
             self.preview.set_armed(False)
             return
         if self._last_qimage is None:
-            # 已经在取：只提示，等 grabbed 回来会自动进待命
-            if self._auto_preview():
+            if self._context() == 'desk_full':
+                self._pick_regions(single_task=True)
+                return
+            if self._context() == 'desk_regions':
+                self._pick_regions()
+                return
+            if self.worker is not None and self.worker.isRunning():
+                self._toast('还没有收到新画面，请检查采集来源')
+                return
+            if self._context() == 'desk_window':
+                started = self._prefetch.grab(self.cfg)
+            else:
+                started = self._auto_preview()
+            if started or self._prefetch.waiting:
                 self._arm_after_prefetch = True
                 self._toast('正在从采集源取画面，取到就可以直接拖框…')
             else:
-                self._toast('还没有画面可框：先点「开始监测」采一路画面')
+                self._toast('暂时没有画面，请检查来源后再点「框选新任务」')
             return
         self.preview.set_armed(True)
         self.preview.setFocus()
@@ -1425,7 +1521,7 @@ class MainWindow(QMainWindow):
             self.btn_add.setObjectName('primary')
         else:
             self.btn_add.setText('框选新任务')
-            self.btn_add.setObjectName('')
+            self.btn_add.setObjectName('addTask')
         self.btn_add.style().unpolish(self.btn_add)
         self.btn_add.style().polish(self.btn_add)
 
@@ -1433,6 +1529,9 @@ class MainWindow(QMainWindow):
     # 预览交互
     # ==================================================================
     def _on_roi_created(self, rect):
+        if self._is_locked():
+            self._toast('区域已锁定：解锁后才能框选新任务')
+            return
         if self._context() == 'desk_regions':
             # 多块区域模式下"一块区域就是一个任务"，要加任务就去屏幕上加一块区域，
             # 不能在画面上再框一层（那样两块画面会重叠，判据也说不清在判谁）
@@ -1457,6 +1556,9 @@ class MainWindow(QMainWindow):
         self._open_task_dialog(tid, is_new=True)
 
     def _on_roi_changed(self, tid, rect):
+        if self._is_locked():
+            self._toast('区域已锁定：解锁后才能改动任务框')
+            return
         t = self._task(tid)
         if not t:
             return
@@ -1479,7 +1581,7 @@ class MainWindow(QMainWindow):
     # ==================================================================
     # 桌面采集区域（多块）
     # ==================================================================
-    def _pick_regions(self):
+    def _pick_regions(self, single_task=False):
         """在屏幕上连续框多块区域，**每块直接成为一个监测任务**。
 
         为什么在屏幕上框而不在软件画面上框：这一层框的就是"要监视哪几块屏幕"，
@@ -1489,9 +1591,13 @@ class MainWindow(QMainWindow):
         if self._is_locked():
             self._toast('区域已锁定：先解锁再添加区域（防止误碰改坏已有区域）')
             return
-        from .screen_pick import pick_regions
+        from .screen_pick import pick_regions, pick_screen_task
         sc = self.cfg.setdefault('source', {}).setdefault('screen', {})
         idx = int(sc.get('index', 0) or 0)
+        if self._screen_geo() is None:
+            self._toast('找不到目标显示器，请在采集设置里重新选择')
+            return
+        generation = self._prefetch.generation
         was_visible = self.isVisible()
         # 先把已有的虚线框藏起来：框选遮罩的底图是全屏截图，
         # 留着框会被截进去，新框的位置就凭感觉对了
@@ -1501,20 +1607,38 @@ class MainWindow(QMainWindow):
         time.sleep(0.18)                  # 等窗口真的消失，否则会把自己抓进去
         QApplication.processEvents()
         try:
-            rects = pick_regions(idx, self)
+            if single_task:
+                rect, img = pick_screen_task(idx, self)
+            else:
+                rects = pick_regions(idx, self)
         finally:
             self.frames.set_visible(True)
             if was_visible:
                 self.show()
                 self.raise_()
                 self.activateWindow()
+        if generation != self._prefetch.generation or self._is_locked():
+            return
+        if single_task:
+            if img is None:
+                self._toast('没有取得桌面画面，请检查显示器和抓屏权限')
+            elif rect:
+                self.on_frame(img)
+                self._on_roi_created(rect)
+            return
         if not rects:
+            return
+        old_screen = dict(sc)
+        if sc.get('mode') == 'window' and self.stop() is False:
             return
         for rect in rects:
             sc.setdefault('regions', []).append(
                 {'id': next_region_id(self.cfg), 'rect': list(rect)})
         sc['mode'] = 'regions'
+        stale = _disable_moved_tasks(self.cfg, old_screen)
         self._sync_region_tasks()
+        if stale:
+            self._banner('已停用 %d 个窗口任务，请按整屏位置重新框选。' % stale, warn=True)
         self._refresh_capture_panel()
         self._set_view('tiles')
         self._toast('已加入 %d 块区域，各成一个任务；判据在任务行里按需调整'
@@ -1537,30 +1661,6 @@ class MainWindow(QMainWindow):
         self._refresh_capture_panel()
         self._set_view(self._view_for_context())
         self._restart_if_running()
-
-    def _mark_manual_stale(self, why=''):
-        """采集帧的坐标系变了，手动框的任务位置就不作数了——先停用，别乱报。
-
-        只有"指定窗口"这一路会真的换坐标系：窗口模式的帧是窗口内容，
-        0~1 坐标指向的是窗口内的像素；整屏与多块区域用的都是整屏原帧，
-        坐标同一套，互切时任务框仍指着同一块屏幕像素，所以不用动。
-        """
-        n = 0
-        # 只动当前这一套：切「指定窗口」是桌面内部的事，不该殃及视频那套任务
-        for t in tasks_of(self.cfg, current_scope(self.cfg)):
-            if t.get('region'):
-                continue          # 区域任务的框跟着区域走，_sync_region_tasks 已重算
-            if t.get('enabled', True):
-                t['enabled'] = False
-                n += 1
-        if not n:
-            return
-        self.refresh_tasks()
-        self._save_cfg()
-        self._push_config()
-        self._banner('%s：%d 个手动框选的任务位置已失效，已暂时停用。'
-                     '请在画面上重新框选，或改用「按区域重建任务」。' % (why, n),
-                     warn=True)
 
     def _rebuild_region_tasks(self):
         """丢掉现有区域任务，按当前区域重建（判据参数回到默认）。"""
@@ -1634,6 +1734,8 @@ class MainWindow(QMainWindow):
         kind = (self.cfg.get('source') or {}).get('type') or 'usb'
         if kind == 'external':
             self.preview.set_idle_text('外部推流 · 等其它程序推画面（本机不取流）')
+        elif kind == 'screen' and self._context() != 'desk_regions':
+            self.preview.set_idle_text('还没有画面 · 点「框选新任务」选择监测区域')
         else:
             self.preview.set_idle_text('还没有画面 · 检查采集设置，或点「开始监测」')
 
@@ -1657,9 +1759,9 @@ class MainWindow(QMainWindow):
         """目标显示器在屏幕坐标系里的矩形（逻辑像素，比例与抓屏一致）。"""
         sc = (self.cfg.get('source') or {}).get('screen') or {}
         screens = QApplication.screens()
-        if not screens:
+        idx = int(sc.get('index', 0) or 0)
+        if not 0 <= idx < len(screens):
             return None
-        idx = int(sc.get('index', 0) or 0) % len(screens)
         return screens[idx].geometry()
 
     def _sync_screen_frames(self):
@@ -1724,6 +1826,9 @@ class MainWindow(QMainWindow):
 
     def _on_region_dragged(self, rid, rect):
         """屏幕上的框被拖过：区域坐标改成新的，任务框跟着走。"""
+        if self._is_locked():
+            self._toast('区域已锁定：解锁后才能拖动区域')
+            return
         sc = (self.cfg.get('source') or {}).get('screen') or {}
         hit = False
         for r in (sc.get('regions') or []):
@@ -1768,37 +1873,23 @@ class MainWindow(QMainWindow):
             self._toast('已切到%s任务（两套任务分开管理，各不覆盖）' % name)
 
     def _on_capture_changed(self):
-        """右侧面板改了采集方式/间隔/窗口：立刻落盘，必要时重启采集。"""
+        """侧栏和设置对话框走同一个切源入口。"""
         if not getattr(self, '_ready', False):
             return
-        sc = self.cfg.setdefault('source', {}).setdefault('screen', {})
-        old = (sc.get('mode'), int(sc.get('hwnd') or 0),
-               round(float(sc.get('interval') or 0), 2))
+        cfg = copy.deepcopy(self.cfg)
+        sc = cfg['source']['screen']
         sc.update(self.panel.capture())
-        new = (sc.get('mode'), int(sc.get('hwnd') or 0),
-               round(float(sc.get('interval') or 0), 2))
-        if new == old:
+        if sc == self.cfg['source']['screen']:
             return
-        self._save_cfg()
-        # 选了"多块区域"却一块都没框：直接引导去框，别留个空配置在这里
-        if sc.get('mode') == 'regions' and not sc.get('regions'):
-            self._toast('还没有框区域，先框出要监视的几块')
-            self._push_config()
-            QTimer.singleShot(80, self._pick_regions)
+        if sc['mode'] == 'regions' and not sc.get('regions'):
+            # 未框选前仍使用原坐标系，取消也不能留下半切换状态。
+            self._pick_regions()
+            self._refresh_capture_panel()
             return
-        if new[0] != old[0]:
-            # 整屏 ↔ 多块区域的坐标是同一套（都是整屏比例），任务框照样指着
-            # 原来那块屏幕像素，不用动；只有进/出"指定窗口"才真的换了坐标系。
-            if 'window' in (new[0], old[0]) or new[1] != old[1]:
-                self._mark_manual_stale('抓取窗口已改变')
-        self._refresh_capture_panel()
-        self._set_view(self._view_for_context())
-        self._toast('采集设置已更新')
-        # 先重启（内部会 stop），再推配置：配置若在采集线程还活着的时候推下去，
-        # 它会拿新范围去判旧画面，那一拍必然报"状态变了"——现场看到的就是
-        # "换个抓取范围就弹一次异常提醒"。
-        self._restart_if_running()
-        self._push_config()
+        running = self.worker is not None and self.worker.isRunning()
+        same_target = _screen_target(sc) == _screen_target(self.cfg['source']['screen'])
+        if self._apply_settings(cfg) and running and same_target:
+            self.start()
 
     def _restart_if_running(self):
         """采集范围一变，正在跑的这一路必须重开：源对象是按旧范围建的。"""
@@ -1806,8 +1897,10 @@ class MainWindow(QMainWindow):
             return
         if (self.cfg.get('source') or {}).get('type') != 'screen':
             return
-        self.stop()
-        QTimer.singleShot(120, self.start)
+        if self.stop() is False:
+            return
+        if any(t.get('enabled', True) for t in active_tasks(self.cfg)):
+            self.start()
 
     def _pick_replay_video(self):
         """回放模式：换一个视频文件（侧栏「选择视频…」）。
@@ -1826,14 +1919,15 @@ class MainWindow(QMainWindow):
             self, '选择回放视频', old or ROOT, '视频文件 (*.mp4 *.avi *.mkv *.mov)')
         if not path:
             return
-        self.cfg.setdefault('source', {}).setdefault('replay', {})['path'] = path
-        self._save_cfg()
-        self._refresh_capture_panel()
-        if self.worker is not None and self.worker.isRunning():
-            self.stop()
-            QTimer.singleShot(150, self.start)
-        else:
-            QTimer.singleShot(100, lambda: self._auto_preview(force=True))
+        if path == old:
+            return
+        running = self.worker is not None and self.worker.isRunning()
+        cfg = copy.deepcopy(self.cfg)
+        cfg['source']['replay']['path'] = path
+        if not self._apply_settings(cfg):
+            return
+        if running:
+            self.start()
         self._toast('回放视频已更换：%s' % os.path.basename(path))
 
     # ==================================================================
@@ -1841,6 +1935,8 @@ class MainWindow(QMainWindow):
     # ==================================================================
     def start(self):
         if self.worker is not None and self.worker.isRunning():
+            return
+        if self.source is not None and self.stop() is False:
             return
         mine = active_tasks(self.cfg)
         if not mine:
@@ -1867,7 +1963,9 @@ class MainWindow(QMainWindow):
         # 两边同时开，后来的一定拿到"设备被占用"。
         self._arm_after_prefetch = False
         self._prefetch.cancel()
-        self._prefetch.wait_idle(2.5)
+        if self._prefetch.wait_idle(2.5) is False:
+            self._toast('预取设备尚未释放，请稍后再点「开始监测」')
+            return
 
         src_cfg = self.cfg.get('source') or {}
         replay = None
@@ -1879,8 +1977,11 @@ class MainWindow(QMainWindow):
                     self, '选择回放视频', ROOT, '视频文件 (*.mp4 *.avi *.mkv *.mov)')
                 if not path:
                     return
-                src_cfg.setdefault('replay', {})['path'] = path
-                self._save_cfg()
+                cfg = copy.deepcopy(self.cfg)
+                cfg['source']['replay']['path'] = path
+                if not self._apply_settings(cfg):
+                    return
+                src_cfg = self.cfg['source']
             replay = {'path': path, 'speed': float((src_cfg.get('replay') or {})
                                                    .get('speed', 6))}
         else:
@@ -1897,13 +1998,7 @@ class MainWindow(QMainWindow):
         run_cfg['tasks'] = active_tasks(self.cfg)
         self.worker = MonitorWorker(run_cfg, source=self.source, replay=replay,
                                     events_dir=(self.cfg.get('store') or {}).get('dir', 'events'))
-        self.worker.frame_ready.connect(self.on_frame)
-        self.worker.tasks_ready.connect(self.on_tasks)
-        self.worker.event_ready.connect(self.on_event)
-        self.worker.health.connect(self.on_health)
-        self.worker.failed.connect(self._on_failed)
-        self.worker.finished.connect(self._on_worker_finished)
-        self.worker.replay_state.connect(self._on_replay_state)
+        self._connect_worker()
 
         # 回放模式才显示播放条；实时采集没有总时长，显示出进度条会误导
         self._replay_paused = False
@@ -1911,7 +2006,11 @@ class MainWindow(QMainWindow):
         self._replay_dur = 0.0
         if replay:
             try:
-                self._replay_dur = ReplaySource(replay['path']).duration
+                probe = ReplaySource(replay['path'])
+                try:
+                    self._replay_dur = probe.duration
+                finally:
+                    probe.close()
             except Exception:
                 self._replay_dur = 0.0
             self.sld_play.blockSignals(True)
@@ -1936,12 +2035,12 @@ class MainWindow(QMainWindow):
         pend = getattr(self, '_pending_seek', None)
         if replay and pend is not None:
             self._pending_seek = None
-            QTimer.singleShot(120, lambda: (self.worker is not None
-                                            and self.worker.isRunning()
-                                            and self.worker.replay_seek(pend)))
+            worker = self.worker
+            QTimer.singleShot(120, lambda: (self.worker is worker and worker.isRunning()
+                                            and worker.replay_seek(pend)))
 
 
-        self._start_ts = time.time()
+        self._start_ts = time.monotonic()
         self._tick.start()
         self._apply_self_hide()
         self.btn_start.setEnabled(False)
@@ -2013,44 +2112,95 @@ class MainWindow(QMainWindow):
         except Exception:
             return 0
 
-    def stop(self):
+    def _connect_worker(self):
+        # stop/wait 不能撤回已排入 Qt 主线程的回调。只接收当前实例的信号。
+        worker = weakref.ref(self.worker)
+
+        def connect(signal, slot):
+            def deliver(*args):
+                if self.worker is not None and worker() is self.worker:
+                    slot(*args)
+            signal.connect(deliver, Qt.QueuedConnection)
+
+        def display_preview():
+            data = self.worker.take_preview()
+            if 'frame' in data:
+                self.on_frame(data['frame'])
+            if 'health' in data:
+                self.on_health(data['health'])
+            if 'replay' in data:
+                self._on_replay_state(data['replay'])
+
+        connect(self.worker.preview_ready, display_preview)
+        connect(self.worker.tasks_ready, self.on_tasks)
+        # wait 期间主线程不能接收排队的信号。直连只留存本轮事件，仍由主线程消费。
+        events = self._worker_events = deque()
+        self.worker.event_ready.connect(events.append, Qt.DirectConnection)
+        connect(self.worker.event_ready, lambda _ev: self.on_event(events.popleft()))
+        connect(self.worker.failed, self._on_failed)
+        connect(self.worker.finished, self._on_worker_finished)
+
+    def _drain_worker_events(self):
+        while self._worker_events:
+            self.on_event(self._worker_events.popleft())
+
+    def _stop_pending(self, reason):
+        self._tick.stop()
+        self.status_left.setText('状态：停止中')
+        self.badge.setText('停止中')
+        self.btn_start.setEnabled(False)
+        self.act_tray_start.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.act_tray_stop.setEnabled(True)
+        self._toast(reason)
+
+    def stop(self, *, replay_ended=False):
+        self._stopping = True
+        self._prefetch.cancel()
+        self._arm_after_prefetch = False
+        self._pending_seek = None
+        self._replay_ended = False
         if self.worker is not None:
             self.worker.stop()
             if not self.worker.wait(6000):
-                self.worker.terminate()
-                self.worker.wait(1000)
+                self._stop_pending('判据线程尚未退出，请稍后再点「停止」')
+                return False
             self.worker = None
+            self._drain_worker_events()
         if self.source is not None:
             try:
-                self.source.stop()
+                stopped = self.source.stop()
             except Exception:
-                pass
+                self._stop_pending('停止采集失败，请检查设备后重试')
+                return False
+            if stopped is False:
+                self._stop_pending('采集设备尚未释放，请稍后再点「停止」')
+                return False
             self.source = None
+        if self._prefetch.wait_idle(2.5) is False:
+            self._stop_pending('预取设备尚未释放，请稍后再点「停止」')
+            return False
+        self._stopping = False
+        self._source_offline = False
         self._tick.stop()
         self._start_ts = None
         # 退出隐身：不然用系统截图工具截本软件，会截出一块"洞"
         self.hider.stop()
         self.frames.set_running(False)
-        # 画面区回到空态（应用图标 + "已停止"）：停用之后还挂着最后一帧，
-        # 值班一眼看过去会以为画面还在走。
-        self._last_qimage = None
-        self._verdicts = {}
-        try:
-            self.preview.set_idle_text('已停止 · 点「开始监测」继续')
-            self.preview.set_frame(None)
-            self.tiles.clear()
-            self.wall.clear()
-        except Exception:
-            pass
-        for row in self.rows.values():
-            row.update_verdict(None)
-        self._reset_judge_rows()
-        self._sync_detail()
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.act_tray_start.setEnabled(True)
         self.act_tray_stop.setEnabled(False)
         self._set_tray_icon('#8A8F98')
+        self._refresh_badge()
+        if replay_ended:
+            # 自然结束保留画面与播放条，即使结束时主窗隐藏在托盘。
+            self.btn_play.setText('播放')
+            self._replay_paused = self._replay_ended = True
+            self.status_left.setText('状态：回放已停止')
+            return
+        self._clear_sample('已停止 · 点「开始监测」继续')
+        self.status_right.clear()
         # 停了就把播放条收起来：再按播放也没有回放线程可控制了
         if hasattr(self, 'playbar'):
             self.playbar.setVisible(False)
@@ -2058,18 +2208,28 @@ class MainWindow(QMainWindow):
             self._replay_paused = False
             self._replay_dur = 0.0
         self.status_left.setText('状态：已停止')
-        self._refresh_badge()
+
+    def _clear_sample(self, hint):
+        self._last_qimage = None
+        self._verdicts = {}
+        self.history.clear()
+        self.preview.set_idle_text(hint)
+        self.preview.set_frame(None)
+        self.tiles.clear()
+        self.wall.clear()
+        for row in self.rows.values():
+            row.update_verdict(None)
+        self._reset_judge_rows()
+        self._sync_detail()
 
     def _on_worker_finished(self):
-        if self.worker is not None and not self.worker.isRunning():
-            self.btn_stop.setEnabled(False)
-            self._apply_self_hide()      # 线程已经结束 -> 退出隐身
-            # 回放自然结束：播放条留着，让人能回看/重新拖，但按钮回到"播放"
-            if getattr(self, 'playbar', None) is not None and self.playbar.isVisible():
-                self.btn_play.setText('播放')
-                self._replay_paused = True
-                self._replay_ended = True
-
+        if self.worker is None:
+            return
+        live, stopping = self.source is not None, self._stopping
+        if self.stop(replay_ended=not live and not stopping) is False:
+            return
+        if live and not stopping:
+            self.status_left.setText('状态：监测异常停止')
 
     def _on_failed(self, msg):
         self.status_right.setText(msg)
@@ -2084,16 +2244,17 @@ class MainWindow(QMainWindow):
         mine = active_tasks(self.cfg)
         on = sum(1 for t in mine if t.get('enabled', True))
         total = len(mine)
-        if running and self._start_ts:
-            up = int(time.time() - self._start_ts)
+        if running and self._source_offline:
+            self.badge.setText('采集异常 ｜ 已暂停判定')
+            self.badge.setStyleSheet('background:#FFF0DD;color:#884700;')
+        elif running and self._start_ts is not None:
+            up = int(time.monotonic() - self._start_ts)
             clock = '%02d:%02d:%02d' % (up // 3600, (up % 3600) // 60, up % 60)
             self.badge.setText('● 运行中 ｜ 已启用 %d/%d ｜ %s' % (on, total, clock))
-            self.badge.setStyleSheet('background:#EAF6EF;color:#1B6E3C;'
-                                     'border-radius:13px;padding:6px 14px;')
+            self.badge.setStyleSheet('background:#E4F6EE;color:#126946;')
         else:
             self.badge.setText('● 未运行 ｜ 已启用 %d/%d' % (on, total))
-            self.badge.setStyleSheet('background:#F0F1F3;color:#6B7280;'
-                                     'border-radius:13px;padding:6px 14px;')
+            self.badge.setStyleSheet('background:#EDF2F6;color:#455C70;')
 
     # ==================================================================
     # 工作线程回调
@@ -2191,38 +2352,36 @@ class MainWindow(QMainWindow):
         tid = self.selected
         t = self._task(tid) if tid else None
         if not t:
-            self.lbl_name.setText('—')
+            self.lbl_name.setText('未选择任务')
             self.lbl_kind.setText('')
-            self.lbl_state.setText('—')
-            self.lbl_state.setStyleSheet('color:#FFF;background:#8A8F98;'
-                                         'border-radius:10px;padding:0 8px;')
-            self.lbl_scope.setText('—')
+            self.lbl_state.hide()
+            self.lbl_scope.setText('')
+            self.btn_cfg_sel.setEnabled(False)
+            self.btn_locate.setEnabled(False)
             self.lbl_detail.setText('选择一行任务查看实时指标')
             self.bar.setValue(0)
             self._refresh_text_panel()
             return
+        self.lbl_state.show()
+        self.btn_cfg_sel.setEnabled(True)
+        self.btn_locate.setEnabled(True)
         self.lbl_name.setText(t.get('name') or t['id'])
         self.lbl_scope.setText(self._scope_summary(t))
         kinds = checks_on(t)
         self.lbl_kind.setText(' + '.join(CHECK_SHORT.get(k, k) for k in kinds) or '未勾选')
-        first = kinds[0] if kinds else KIND_FREEZE
-        self.lbl_kind.setStyleSheet('color:#FFFFFF;background:%s;border-radius:10px;'
-                                    'padding:0 8px;' % KIND_COLORS.get(first, '#8A8F98'))
 
         v = self._verdicts.get(tid)
         if not v:
             self.lbl_state.setText('初始化')
-            self.lbl_state.setStyleSheet('color:#FFF;background:#8A8F98;'
-                                         'border-radius:10px;padding:0 8px;')
-            self.lbl_detail.setText('等待采样…　采集开始后这里显示每个判据的实时指标')
+            self.lbl_state.setStyleSheet(badge_style())
+            self.lbl_detail.setText('等待采样…')
             self.bar.setValue(0)
             self._refresh_text_panel()
             return
 
-        text, color = state_style(v.get('state'), v.get('healthy'))
-        self.lbl_state.setText(v.get('label') or text)
-        self.lbl_state.setStyleSheet('color:#FFFFFF;background:%s;border-radius:10px;'
-                                     'padding:0 8px;' % color)
+        text, color = verdict_style(v)
+        self.lbl_state.setText(text)
+        self.lbl_state.setStyleSheet(badge_style(color))
 
         # 一行摘要：只写"主判据"那句，全部判据的明细在播报表里逐行看得到，
         # 这里再铺一屏多行会把画面挤小。
@@ -2252,11 +2411,13 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # 画面下方的"任务判定播报"与"框内文字"
     # ------------------------------------------------------------------
-    def _judge_stamp(self, t_virtual):
+    def _judge_stamp(self, sample_t):
         """判定时刻：回放显示视频内时刻，实时显示钟点。"""
-        if getattr(self, 'playbar', None) is not None and self.playbar.isVisible():
-            return self._fmt_sec(t_virtual)
-        return time.strftime('%H:%M:%S')
+        if sample_t is None:
+            return '—'
+        if not self.playbar.isHidden():
+            return self._fmt_sec(sample_t)
+        return time.strftime('%H:%M:%S', time.localtime(sample_t))
 
     def _reset_judge_rows(self):
         """任务增删后重建播报表（行号映射失效，下一次判定会重新铺）。"""
@@ -2273,10 +2434,10 @@ class MainWindow(QMainWindow):
         detail = ' '.join(str(v.get('detail') or '').split())
         healthy = v.get('healthy')
         if healthy is True:
-            return ('无异常', '#2E9E5B')
+            return ('无异常', '#126B4A')
         if healthy is False:
-            return ('异常：' + (detail or v.get('label') or ''), '#D24B4A')
-        return ('待定：' + (detail or v.get('label') or '采样中'), '#C99A2E')
+            return ('异常：' + (detail or v.get('label') or ''), '#B32B34')
+        return ('待定：' + (detail or v.get('label') or '采样中'), '#895700')
 
     def _refresh_judge_table(self, payload):
         """每到判定时间点刷新一遍：任务 / 判据 / 判定时刻 / 结果。
@@ -2287,7 +2448,6 @@ class MainWindow(QMainWindow):
         ids = [t['id'] for t in active_tasks(self.cfg) if t['id'] in tasks]
         if len(ids) != len(self._judge_rows):
             self._reset_judge_rows()
-        stamp = self._judge_stamp(float(payload.get('t') or 0.0))
         self.tbl_judge.setUpdatesEnabled(False)
         try:
             for tid in ids:
@@ -2303,10 +2463,12 @@ class MainWindow(QMainWindow):
                     for c in (1, 2, 3):
                         self.tbl_judge.setItem(row, c, QTableWidgetItem(''))
                 self.tbl_judge.item(row, 0).setText(v.get('name') or tid)
+                self.tbl_judge.item(row, 0).setToolTip(v.get('name') or tid)
                 kinds = v.get('kinds') or []
                 self.tbl_judge.item(row, 1).setText(
                     ' + '.join(CHECK_SHORT.get(k, k) for k in kinds) or '—')
-                self.tbl_judge.item(row, 2).setText(stamp)
+                # 其他任务到期时会一起收到慢任务的旧结论，不能冒充本次采样。
+                self.tbl_judge.item(row, 2).setText(self._judge_stamp(v.get('sample_t')))
                 res, color = self._judge_result(v)
                 cell = self.tbl_judge.item(row, 3)
                 cell.setText(res)
@@ -2351,7 +2513,8 @@ class MainWindow(QMainWindow):
     def _refresh_text_panel(self):
         ev, kind, c = self._selected_evidence()
         if not ev:
-            self.lbl_text_meta.setText('这块区域还没有文字可显示')
+            self.lbl_text_meta.setText('暂无区域文字')
+            self.lbl_text_meta.setStyleSheet('')
             if self.txt_snapshot.toPlainText():
                 self.txt_snapshot.setPlainText('')
             return
@@ -2370,7 +2533,7 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_text_meta.setText('未读到文字：%s（判定照旧按像素帧差走）'
                                        % (note or '画面太糊或区域不对'))
-            self.lbl_text_meta.setStyleSheet('color:#C99A2E;')
+            self.lbl_text_meta.setStyleSheet('color:#895700;')
         body = '\n'.join(lines)
         if self.txt_snapshot.toPlainText() != body:
             self.txt_snapshot.setPlainText(body)
@@ -2384,6 +2547,12 @@ class MainWindow(QMainWindow):
     # ==================================================================
     def on_event(self, ev):
         ev = dict(ev or {})
+        if ev.get('source') == 'replay':
+            ev['scope_label'] = '回放演练'
+            if 'media_t' in ev:
+                ev['text'] = '视频 %s 秒：%s' % (ev['media_t'], ev['text'])
+            self._record(ev)
+            return
         # 事件打上"来自哪套任务"：日志文件仍然一天一个、两套共用，
         # 靠这一列分辨是 USB 信号还是桌面监视报的。任务事件按 task_id
         # 反查（比按当前模式更准：切模式那一刻迟到的告警不会被归错），
@@ -2392,14 +2561,19 @@ class MainWindow(QMainWindow):
             self._stamp_scope(ev)
         # 严重事件先定好"确认用的键"：日志表的确认列和未确认清单必须用同一个键，
         # 否则会出现"清单里明明有，表里却显示已确认"的错位。
-        if ev.get('level') == '严重' and '_key' not in ev:
+        if ev.get('level') == '严重':
+            ev.setdefault('day', time.strftime('%Y-%m-%d'))
             ev['_key'] = self._ack_key(ev)
         self._record(ev)
         level = ev.get('level', '信息')
+        if ev.get('kind') == 'device':
+            self._source_offline = level == '警告'
+            self._refresh_badge()
         if level == '严重':
             # 先登记"未确认"，再决定弹不弹窗：弹窗被直接叉掉、或用户根本没看，
             # 这条告警也要留在下面的日志表里等确认，不能跟着窗口一起消失。
             self._pending_add(ev)
+            self.notifier.notify(ev)  # 是否重推由 repeat_push 决定，与重复弹窗无关。
             repopup = bool((self.cfg.get('notify') or {}).get('repopup', True))
             if ev.get('repeat'):
                 # 同一个异常还在持续、且已到"下一次报警间隔"：托盘转红、横幅刷新；
@@ -2414,41 +2588,23 @@ class MainWindow(QMainWindow):
             else:
                 self._alarm(ev)
         elif level == '警告':
+            if ev.get('kind') == 'device':
+                self._clear_sample(ev['text'])
+                self.status_right.setText(ev['text'])
             self._banner('【警告】%s：%s' % (ev.get('task', ''), ev.get('text', '')), warn=True)
         elif level == '恢复':
+            if ev.get('kind') == 'device':
+                self._banner('【采集恢复】' + ev['text'], warn=True)
+                return
             self._set_tray_icon('#2E9E5B' if (self.worker is not None
                                               and self.worker.isRunning()) else '#8A8F98')
             self._banner('【恢复】%s：%s' % (ev.get('task', ''), ev.get('text', '')), warn=True)
-            # 恢复后清掉"已确认"标记：同一任务下次再异常要重新弹窗。
-            # 确认键是 (来源, 任务名, 正文)，不含判据 kind（日志里没有它），
-            # 所以这里按任务名清——同一任务上两种判据同时报警的情况很少，
-            # 而"恢复后还弹不回来"的代价比"多弹一次"大得多。
-            tid = ev.get('task_id')
-            tname = str(ev.get('task') or '')
-            self._acked = set(k for k in self._acked
-                              if not (k[0] == 'log' and k[1] == tname))
-            # 但已经报过的告警即使恢复了也不能自动算"已确认"——异常本身
-            # 值班还没看过，只是它自己结束了。列表里标成"已恢复"，等人确认。
-            for item in self._pending.values():
-                e = item.get('ev') or {}
-                if e.get('task_id') == tid and e.get('kind') == ev.get('kind'):
-                    item['state'] = '已恢复'
+            ledger.apply_event(self._pending, self._acked, ev)
             self._refresh_pending_ui()
 
     # ------------------------------------------------------------------
-    # 未确认告警（当日）
-    # ------------------------------------------------------------------
     def _pending_add(self, ev):
-        key = self._ack_key(ev)
-        if key in self._acked:
-            self._refresh_pending_ui()
-            return
-        item = self._pending.get(key)
-        if item is None:
-            self._pending[key] = {'ev': dict(ev), 'n': 1, 'state': '待确认'}
-        else:
-            item['ev'] = dict(ev)
-            item['n'] = int(item.get('n', 1) or 1) + 1
+        ledger.apply_event(self._pending, self._acked, ev)
         self._refresh_pending_ui()
 
     def _pending_list(self, exclude=None):
@@ -2460,22 +2616,30 @@ class MainWindow(QMainWindow):
             ev['n'] = int(it.get('n', 1) or 1)
             ev['state'] = it.get('state') or '待确认'
             out.append(ev)
-        out.sort(key=lambda e: str(e.get('time') or ''), reverse=True)
+        out.reverse()  # 按最后一次写入排序，不能用跨日的时分秒排序。
         return out
 
     def _refresh_pending_ui(self):
         """刷新"未确认 N 条"提示、日志表的确认列、以及弹窗里的历史清单。"""
         n = len(self._pending)
-        if n:
-            self.lbl_pending.setText('● %d' % n)
+        if self.ck_only_unacked.isChecked():
+            # 一轮告警只显示一行；确认后自动补入较早的未结项。
+            self.table.setRowCount(0)
+            for key in reversed(list(islice(reversed(self._pending), 500))):
+                self._log_row(self._pending[key]['ev'])
+        if self._log_incomplete:
+            self.lbl_pending.setText('日志不全 · %d' % n)
+            self.lbl_pending.setStyleSheet('color:#B3261E;font-weight:700;')
+            self.lbl_pending.setToolTip('仅显示已读取的告警。请检查日志目录权限和文件占用后重启。')
+        elif n:
+            self.lbl_pending.setText('待确认 %d 条' % n)
             self.lbl_pending.setStyleSheet('color:#B3261E;font-weight:700;')
             self.lbl_pending.setToolTip(
-                '今天还有 %d 条告警没人确认。点日志最后一列"未确认"，'
-                '或用"确认…"批量确认。' % n)
+                '共 %d 条未确认，含跨日和已恢复的告警。勾选“未确认”查看最近 500 条。' % n)
         else:
-            self.lbl_pending.setText('●')
-            self.lbl_pending.setStyleSheet('color:#C9CED6;')
-            self.lbl_pending.setToolTip('当天没有待确认的告警')
+            self.lbl_pending.setText('无待确认告警')
+            self.lbl_pending.setStyleSheet('color:#516779;')
+            self.lbl_pending.setToolTip('没有待确认的告警')
         for r in range(self.table.rowCount()):
             it0 = self.table.item(r, LOG_COL_TIME)
             it1 = self.table.item(r, LOG_COL_LEVEL)
@@ -2485,7 +2649,9 @@ class MainWindow(QMainWindow):
             key = it0.data(Qt.UserRole) if it0 is not None else None
             level = it1.text() if it1 is not None else ''
             f = QFont(cell.font())
-            if level != '严重':
+            if key == ('replay',):
+                cell.setText('演练')
+            elif level != '严重':
                 cell.setText('—')
                 cell.setForeground(QColor('#9CA3AF'))
                 f.setBold(False)
@@ -2494,16 +2660,21 @@ class MainWindow(QMainWindow):
                 cell.setText('未确认')
                 cell.setForeground(QColor('#B3261E'))
                 f.setBold(True)
-                cell.setToolTip('点这里确认；确认后会在日志里补一条"值班已确认"')
+                item = self._pending[key]
+                cell.setToolTip('%s，共提醒 %d 次。点击确认并记录到日志。'
+                                % (item['state'], item['n']))
             else:
                 cell.setText('已确认')
                 cell.setForeground(QColor('#6B7280'))
                 f.setBold(False)
                 cell.setToolTip('')
             cell.setFont(f)
-        self._apply_log_filter()
         if self.alarm_dlg.isVisible():
-            self.alarm_dlg.set_pending(self._pending_list())
+            current = self._ack_key(self.alarm_dlg._ev)
+            if current[3] and current not in self._pending:
+                self.alarm_dlg.dismiss()
+            else:
+                self.alarm_dlg.set_pending(self._pending_list(exclude=current), total=n)
         # 托盘状态点跟着"还有没有未确认告警"走：确认完最后一条就该回到绿/灰，
         # 不能因为曾经报过一次就永远红着。
         if getattr(self, 'tray', None) is not None:
@@ -2514,30 +2685,35 @@ class MainWindow(QMainWindow):
                 self._set_tray_icon('#2E9E5B' if running else '#8A8F98')
 
     def _apply_log_filter(self, *_args):
-        only = self.ck_only_unacked.isChecked()
-        for r in range(self.table.rowCount()):
-            cell = self.table.item(r, LOG_COL_ACK)
-            unacked = bool(cell is not None and cell.text() == '未确认')
-            self.table.setRowHidden(r, bool(only and not unacked))
+        if not self.ck_only_unacked.isChecked():
+            self.table.setRowCount(0)
+            for ev in self._recent:
+                self._log_row(ev)
+        self._refresh_pending_ui()
 
     def _confirm_keys(self, keys):
-        keys = [k for k in (keys or []) if k in self._pending]
+        keys = list(dict.fromkeys(k for k in keys if k in self._pending))
         if not keys:
-            self._toast('没有可确认的告警：先在日志表里点一下"未确认"那一列')
+            self._toast('没有可确认的告警：请先选中未确认的告警')
             return 0
+        count = 0
         for key in keys:
-            it = self._pending.pop(key, None)
-            if it is None:
-                continue
-            ev = it.get('ev') or {}
-            self._acked.add(key)
-            # 确认也落盘：重启后按日志就能还原"哪些还没确认"
-            self._record({'time': time.strftime('%H:%M:%S'), 'level': '信息',
-                          'task': ev.get('task', ''), 'shot': '',
-                          'text': '值班已确认：%s' % (ev.get('text', '') or '')})
+            ev = self._pending[key]['ev']
+            ack = {field: ev.get(field, '') for field in
+                   ('task', 'task_id', 'kind', 'incident', 'scope', 'scope_label')}
+            ack.update(time=time.strftime('%H:%M:%S'), level='信息', action='ack',
+                       text='值班已确认：%s' % ev['text'], shot='')
+            # 先落盘再撤销待确认，写入失败的条目允许原样重试。
+            if not self._record(ack):
+                break
+            ledger.apply_event(self._pending, self._acked, ack)
+            count += 1
         self._refresh_pending_ui()
-        self._toast('已确认 %d 条告警（已记入日志）' % len(keys))
-        return len(keys)
+        if count == len(keys):
+            self._toast('已确认 %d 条告警（已记入日志）' % count)
+        else:
+            self._toast('已确认 %d 条，其余未写入日志，请检查目录权限和磁盘空间后重试' % count)
+        return count
 
     def _confirm_selected(self):
         rows = sorted({i.row() for i in self.table.selectedIndexes()})
@@ -2547,14 +2723,6 @@ class MainWindow(QMainWindow):
             k = it.data(Qt.UserRole) if it is not None else None
             if k in self._pending:
                 keys.append(k)
-        if not keys:
-            # 没选中任何行时，退一步确认最新那条未确认的（值班最常做的就是这件事）
-            for r in range(self.table.rowCount()):
-                it = self.table.item(r, LOG_COL_TIME)
-                k = it.data(Qt.UserRole) if it is not None else None
-                if k in self._pending:
-                    keys = [k]
-                    break
         self._confirm_keys(keys)
 
     def _confirm_all(self):
@@ -2563,7 +2731,7 @@ class MainWindow(QMainWindow):
     def _focus_pending(self):
         """弹窗里点"查看未确认告警"：回到主界面的日志区并只显示未确认的。"""
         if self.alarm_dlg.isVisible():
-            self.alarm_dlg.ack()
+            self.alarm_dlg.dismiss()
         self._show_normal()
         if not self._pending:
             self._toast('当前没有未确认的告警')
@@ -2580,7 +2748,7 @@ class MainWindow(QMainWindow):
         告警不会被归错）；非任务事件（启动/停止/设置变更）用当前模式。
         """
         t = self._task(ev.get('task_id') or '')
-        scope = task_scope(t) if t is not None else current_scope(self.cfg)
+        scope = ev.get('scope') or (task_scope(t) if t is not None else current_scope(self.cfg))
         ev['scope'] = scope
         ev['scope_label'] = SCOPE_TEXT.get(scope, '')
         return ev
@@ -2588,85 +2756,72 @@ class MainWindow(QMainWindow):
     def _record(self, ev):
         """写界面表格 + 落盘（按天分文件）。所有事件都走这里。"""
         ev = dict(ev or {})
-        if not ev.get('scope_label'):
+        if not ev.get('scope_label') and ev.get('action') != 'ack':
             self._stamp_scope(ev)
-        self._log_row(ev)
-        self.event_store.append(ev)
+        # 界面由独立定时器分批维护，不让首条告警等待目录清理。
+        saved = bool(self.event_store.append(ev, maintain=False))
+        if not saved:
+            if ev.get('action') == 'ack':
+                return False
+            self.status_right.setText('日志未保存，请在设置中核对本机专用目录、权限和磁盘空间')
+        self._recent.append(ev)
+        if not self.ck_only_unacked.isChecked():
+            self._log_row(ev)
         self._refresh_log_hint()
+        return saved
+
+    def _maintain_store(self):
+        if self.event_store.maintain(budget=0.010) is None:
+            self._maintenance_timer.start(20)
+            return
+        self._refresh_log_hint()
+        self._maintenance_timer.start(60000)
 
     def _refresh_log_hint(self):
+        self.status_maintenance.setText(self.event_store.cleanup_error)
+        self.status_maintenance.setVisible(bool(self.event_store.cleanup_error))
         keep = self.event_store.keep_days
         abs_path = self.event_store.today_path()
         size = ''
         try:
-            if os.path.exists(abs_path):
-                size = '　·　%.1f KB' % (os.path.getsize(abs_path) / 1024.0)
-        except OSError:
-            pass
+            path = self.event_store.log_path()
+            if path.exists():
+                size = '　·　%.1f KB' % (path.stat().st_size / 1024.0)
+        except (OSError, evidence.EvidenceError):
+            size = ' · 日志不可用'
         # 文字留在 label 里（自动化测试要能读到今天几条 + 路径），但 label 本身隐藏，
         # 免得四百来像素宽的一行里再挤一个"今天 N 条"。
-        self.lbl_log.setText('今天 %d 条%s　%s' % (self.table.rowCount(), size,
+        self.lbl_log.setText('近期 %d 条%s　%s' % (len(self._recent), size,
                                                   os.path.basename(abs_path)))
-        self.lbl_log.setToolTip('今天 %d 条%s\n日志文件：%s\n保留 %d 天'
-                                % (self.table.rowCount(), size, abs_path, keep))
+        self.lbl_log.setToolTip('近期 %d 条%s\n今天的日志文件：%s\n保留 %d 天'
+                                % (len(self._recent), size, abs_path, keep))
 
     def _load_today_log(self, limit=200):
-        """把今天已落盘的日志读回表格，并还原"未确认告警"清单。
-
-        日志里没有 task_id/kind（一天一个纯文本文件的代价），只能按
-        "任务 + 说明"配对；确认动作本身会写一条"值班已确认：<说明>"，
-        所以看到对应确认记录就算已确认。重复提醒的说明带"（异常仍在持续）"，
-        归并到同一条时去掉后缀，免得一条持续故障刷出十几行"未确认"。
-        """
-        self.table.setRowCount(0)
-        evs = self.event_store.tail(limit)
-        acked = set()
-        for ev in evs:
-            txt = str(ev.get('text') or '')
-            if ev.get('level') == '信息' and txt.startswith('值班已确认：'):
-                acked.add(txt.split('：', 1)[1].strip())
-        for ev in evs:                       # 正序入表：先有确认状态，行才对
-            self._log_row(ev)
-        self._pending = {}
-        for ev in reversed(evs):             # 最新的在上
-            if ev.get('level') != '严重':
-                continue
-            base = str(ev.get('text') or '').split('（异常仍在持续）')[0].strip()
-            if not base or base in acked:
-                continue
-            # 键必须和实时告警用的是同一个（见 _ack_key）：否则同一条异常会
-            # 在清单里出现两份，确认掉一份另一份还在。
-            item = dict(ev)
-            item['text'] = base
-            key = self._ack_key(item)
-            if key in self._pending:
-                self._pending[key]['n'] += 1
-            else:
-                self._pending[key] = {'ev': item, 'n': 1, 'state': '待确认'}
-        if len(self._pending) > 20:          # 一天下来别让列表无限长
-            for k in list(self._pending)[20:]:
-                self._pending.pop(k, None)
-        self._refresh_pending_ui()
+        """顺序还原全部留存日志的未结事项，既不重报也不改写旧文件。"""
+        self._pending, self._acked, self._recent, self._log_incomplete = ledger.restore(
+            self.event_store, limit)
+        self._apply_log_filter()
         self._refresh_log_hint()
 
     def _open_log_dir(self):
-        d = self.event_store.log_dir
         try:
-            if not os.path.isdir(d):
-                os.makedirs(d)
+            d = self.event_store.log_folder()
+            if not d.is_dir():
+                self._toast('尚无日志目录，首次写入日志时将自动创建')
+                return
             os.startfile(d)
-        except Exception as exc:
-            self._toast('打不开日志目录：%s' % exc)
+        except (OSError, evidence.EvidenceError):
+            self._toast('无法打开日志目录，请核对本机目录和权限')
 
     def _open_today_log(self):
-        path = self.event_store.today_path()
-        if not os.path.exists(path):
-            self._toast('今天的日志还没有内容；开始监测后会自动写入')
-            return
         try:
+            path = self.event_store.log_path()
+            if not path.exists():
+                self._toast('今天的日志还没有内容；开始监测后会自动写入')
+                return
             os.startfile(path)
-        except Exception as exc:
-            self._toast('打不开日志文件：%s' % exc)
+        except (OSError, evidence.EvidenceError):
+            self._toast('无法打开日志文件，请核对本机目录和权限')
 
     def _log_row(self, ev):
         """插一行日志。严重级附带确认状态（在第 5 列，点一下就确认）。"""
@@ -2680,9 +2835,15 @@ class MainWindow(QMainWindow):
         # 模式作为任务列前缀：这一栏本来就窄，独立一列会把"说明"挤没
         task_text = ('%s · %s' % (scope_text, task_name)
                      if scope_text and task_name else (task_name or scope_text))
-        values = [ev.get('time', ''), level, task_text, ev.get('text', ''), '—']
+        stamp = ev.get('time', '')
+        if ev.get('day') and ev['day'] != self.event_store.today():
+            stamp = '%s %s' % (ev['day'][5:], stamp)
+        values = [stamp, level, task_text, ev.get('text', ''), '—']
         key = ev.get('_key')
-        if key is None and level == '严重':
+        if scope_text == '回放演练':
+            values[-1] = '演练'
+            key = ('replay',)
+        elif key is None and level == '严重':
             key = self._ack_key(ev)
         for col, text in enumerate(values):
             item = QTableWidgetItem(str(text))
@@ -2692,6 +2853,8 @@ class MainWindow(QMainWindow):
                 f = QFont(item.font())
                 f.setBold(True)
                 item.setFont(f)
+            if col == LOG_COL_TASK and not scope_text:
+                item.setToolTip(task_name)
             if col == LOG_COL_TASK and scope_text:
                 # 列宽固定，名字长了会省略——完整信息放 tooltip
                 item.setToolTip('%s（来自%s采集模式）' % (task_name or '—',
@@ -2704,8 +2867,10 @@ class MainWindow(QMainWindow):
             if col == LOG_COL_TEXT and ev.get('shot'):
                 item.setData(Qt.UserRole, ev['shot'])
             self.table.setItem(row, col, item)
+        tip = str(values[LOG_COL_TEXT])
         if ev.get('shot'):
-            self.table.item(row, LOG_COL_TEXT).setToolTip('双击查看现场截图')
+            tip += '\n双击查看现场截图'
+        self.table.item(row, LOG_COL_TEXT).setToolTip(tip)
         while self.table.rowCount() > 500:
             self.table.removeRow(self.table.rowCount() - 1)
         self.table.scrollToTop()
@@ -2731,55 +2896,38 @@ class MainWindow(QMainWindow):
                 QApplication.beep()
             except Exception:
                 pass
-        self.notifier.notify(ev)
-
         if notify.get('popup', True):
             # 已确认过的同一条异常不再弹第二次（横幅、托盘、群消息照旧），
             # 否则值班点完"确认"，下一轮采样又把同一个窗子弹回来，跟没关一样。
             # 未确认的则由"下一次报警间隔"控制重复弹窗的疏密。
             if self._ack_key(ev) in self._acked:
                 return
-            pm = QPixmap(ev['shot']) if ev.get('shot') and os.path.exists(ev['shot']) \
-                else None
+            pm = None
+            directory = self.event_store.snap_dir
+            if ev.get('shot'):
+                try:
+                    pm = QPixmap(evidence.checked_shot(ev['shot'], directory, managed_only=True))
+                except (OSError, evidence.EvidenceError):
+                    self._toast('截图不可用，请核对本机截图目录')
             # 弹窗里顺便列出其它未确认的告警：窗口被直接叉掉也不至于丢掉历史
             me = self._ack_key(ev)
             others = self._pending_list(exclude=me)
             total = len(self._pending)
             self.alarm_dlg.set_avoid_rects(self._desk_region_rects())
             self.alarm_dlg.set_pending(others, total=total)
-            self.alarm_dlg.show_alarm(ev, pm)
+            self.alarm_dlg.show_alarm(ev, pm, snap_dir=directory)
 
-    @staticmethod
-    def _ack_key(ev):
-        """确认用的键。**必须和"从日志还原"时算出来的键一模一样。**
-
-        日志里只存 time / level / task / text 四样（见 store.py），没有 task_id，
-        也没有判据 kind。所以键只能用"任务名 + 告警正文"来算。
-        早前这里是 (task_id, kind, level)，而启动时还原用的是
-        ('log', task, text)，两者永远对不上：同一条异常在未确认清单里出现两次，
-        确认掉一条另一条还在——表现就是"点了确认还是显示未确认、弹窗反复回来"，
-        现场描述的"弹窗关不掉"有一半是这么来的。
-
-        「（异常仍在持续）」后缀要剥掉：同一件事重复提醒时正文会带这个后缀，
-        不剥的话每提醒一次就多一个"未确认"。
-        """
-        base = str(ev.get('text') or '').split('（异常仍在持续）')[0].strip()
-        return ('log', str(ev.get('task') or ''), base)
+    _ack_key = staticmethod(ledger.ack_key)
 
     def _on_alarm_acked(self, ev):
-        """值班点了「确认并关闭」：记一条日志留痕，并标记该条异常已阅。"""
         key = self._ack_key(ev)
-        self._acked.add(key)
-        self._pending.pop(key, None)
-        self._record({'time': time.strftime('%H:%M:%S'), 'level': '信息',
-                      'task': ev.get('task', ''), 'shot': '',
-                      'text': '值班已确认：%s' % (ev.get('text', '') or '')})
-        self._refresh_pending_ui()
+        if key in self._pending:  # 测试台联动弹窗不登记，也不写正式确认。
+            self._confirm_keys([key])
 
     def _banner(self, text, warn=False):
         style = ('background:#FDF4E3;color:#854F0B;border:1px solid #EED9A8;'
                  if warn else 'background:#FDEDED;color:#A32D2D;border:1px solid #F3C4C4;')
-        self.banner.setStyleSheet(style + 'border-radius:10px;padding:10px 14px;'
+        self.banner.setStyleSheet(style + 'border-radius:4px;padding:8px 12px;'
                                          'font-weight:500;')
         self.banner.setText(text.replace('\n', ' ｜ '))
         self.banner.setVisible(True)
@@ -2790,8 +2938,11 @@ class MainWindow(QMainWindow):
             return                     # 最后一列是确认，双击不开截图
         item = self.table.item(row, LOG_COL_TEXT)
         shot = item.data(Qt.UserRole) if item is not None else None
-        if shot and os.path.exists(shot):
-            os.startfile(shot)
+        if shot:
+            try:
+                os.startfile(evidence.checked_shot(shot, self.event_store.snap_dir))
+            except (OSError, evidence.EvidenceError):
+                self._toast('无法打开截图，请核对截图是否在当前本机存证目录')
 
     def _toast(self, text):
         self.statusBar().showMessage(text, 4000)
@@ -2826,62 +2977,61 @@ class MainWindow(QMainWindow):
 
     def open_settings(self):
         dlg = SettingsDialog(self.cfg, autostart=self._autostart_exists(),
-                             cfg_path=self.cfg_path, parent=self)
-        if dlg.exec() != QDialog.Accepted:
-            # 窗口里点过页内的「保存」：磁盘已经更新，但 self.cfg 还是旧的。
-            # 不在这里接回来，运行中的通知仍会用旧地址——"测试通过、真告警发不出去"。
-            if dlg.saved_inline():
-                self.cfg = load_config(self.cfg_path)
-                self.notifier.set_config(self.cfg)
-                self._refresh_capture_panel()
-                self._toast('设置已保存')
-            return
-        old_type = (self.cfg.get('source') or {}).get('type')
-        old_smode = ((self.cfg.get('source') or {}).get('screen') or {}).get('mode')
-        old_cd = int((self.cfg.get('notify') or {}).get('cooldown', 300))
-        old_log = (self.cfg.get('store') or {}).get('log_dir', 'logs')
-        self.cfg = dlg.result_cfg()
+                             cfg_path=self.cfg_path, parent=self,
+                             save_inline=self._apply_settings)
+        if dlg.exec() == QDialog.Accepted:
+            self._apply_settings(dlg.result_cfg(), dlg.autostart)
 
-        # 全局"重复提醒间隔"改了：原来是跟随默认值（等于旧全局值）的任务一起改，
-        # 单独调过值的任务保留自己的设置。
-        new_cd = int((self.cfg.get('notify') or {}).get('cooldown', 300))
+    def _apply_settings(self, cfg, autostart=None):
+        previous = self.cfg
+        old_src, new_src = previous['source'], cfg['source']
+        changed = _capture_key(old_src) != _capture_key(new_src)
+        if changed:
+            # 旧线程、排队的信号和预取画面都不能进入新的坐标系。
+            if self.stop() is False:
+                return False
+        stale = _disable_moved_tasks(cfg, old_src['screen'])
+        old_cd = int(previous['notify']['cooldown'])
+        new_cd = int(cfg['notify']['cooldown'])
         if new_cd != old_cd:
-            for t in self.cfg['tasks']:
+            for t in cfg['tasks']:
                 if int(t.get('cooldown', old_cd) or old_cd) == old_cd:
                     t['cooldown'] = new_cd
 
-        self.event_store = self._make_store()
-        self.notifier.set_config(self.cfg)
-        self._apply_autostart(dlg.autostart)
+        self.cfg = cfg
         if not self._save_cfg():
-            return
-        new_type = (self.cfg.get('source') or {}).get('type')
-        # 采集来源换了族（USB ↔ 桌面）：**先停采集，再推配置**。
-        # 反过来的顺序会留下几十毫秒的窗口：旧线程已经拿到新那套任务，却还在判
-        # 旧来源的画面。两套任务的坐标不在一个坐标系里，这一拍必然判出
-        # "状态全变了"，于是"切一次模式弹一次异常提醒"。顺序换过来就没这一拍。
-        if old_type != new_type and self.worker is not None:
-            self.stop()
-        self._push_config()
-        if (self.cfg.get('store') or {}).get('log_dir', 'logs') != old_log:
+            self.cfg = previous
+            self._refresh_capture_panel()
+            return False
+        if previous['store'] != self.cfg['store']:
+            self.event_store = self._make_store()
+            self._maintenance_timer.start(0)
+        if previous['store']['dir'] != self.cfg['store']['dir']:
+            self.alarm_dlg.clear_shot('截图目录已更换，原图保留在旧目录')
+            if self._shots_dlg is not None:
+                self._shots_dlg.store = self.event_store
+                self._shots_dlg.reload()
+        self.notifier.set_config(self.cfg)
+        if autostart is not None:
+            self._apply_autostart(autostart)
+        if previous['store']['log_dir'] != self.cfg['store']['log_dir']:
             self._load_today_log()
         else:
             self._refresh_log_hint()
-        self._refresh_capture_panel()
-        self._apply_self_hide()      # 隐身开关可能刚被改过
-        if old_type != new_type:
-            # USB ↔ 桌面：两套任务的坐标系不同，切换就把清单整套换掉
-            self._switch_scope('采集来源已更换，点「开始监测」重新开始')
-            # 换成视频类来源后先把画面显示出来：否则又回到"必须先点开始"那一步，
-            # 而换完来源最想做的事恰恰是"框一块新区域"。
+        self._apply_self_hide()
+        if changed:
+            self._switch_scope('采集来源已更换，请核对区域后点「开始监测」')
             QTimer.singleShot(200, lambda: self._auto_preview(force=True))
         else:
-            new_smode = ((self.cfg.get('source') or {}).get('screen') or {}).get('mode')
-            if old_smode != new_smode and 'window' in (old_smode, new_smode):
-                # 桌面内部只有"指定窗口"是另一套坐标系：进/出它，手动任务框失效
-                self._mark_manual_stale('抓取范围已改变')
+            if any(previous[k] != self.cfg[k] for k in ('tasks', 'timing', 'judge', 'store')):
+                self._push_config()
+            self._refresh_capture_panel()
             self._set_view(self._view_for_context())
             self._toast('设置已保存')
+        if stale:
+            self._banner('抓取目标已改变，已停用 %d 个位置失效的桌面任务。'
+                         '请重新框选，或核对位置后再启用。' % stale, warn=True)
+        return True
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -2919,20 +3069,38 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def _quit(self):
-        self.stop()
-        # 退出前把桌面上的虚线框一起收掉：它们是不带父窗口的置顶窗口，
-        # 留在屏幕上会变成"程序关了、框还在"的幽灵
-        try:
-            self.frames.clear()
-        except Exception:
-            pass
-        try:
-            self.alarm_dlg.close()      # 独立窗口，不随主窗口销毁
-        except Exception:
-            pass
+        if self._exiting:
+            return True
+        if self._test_dlg is not None and not self._test_dlg.close():
+            self._show_normal()
+            self._toast('测试台判据尚未退出，请稍后重试退出')
+            return False
+        if self.stop() is False:
+            self._show_normal()
+            return False
+        warm = getattr(self, '_ocr_warm_thread', None)
+        if warm is not None and warm.is_alive():
+            warm.join(3.0)
+            if warm.is_alive():
+                self._show_normal()
+                self._toast('文字识别仍在初始化，请稍后重试退出')
+                return False
+        # quit 可能再次向主窗口发送 close，不能二次收尾或把退出当作人工确认。
+        self._exiting = True
+        self._maintenance_timer.stop()
+        self._notify_timer.stop()
+        pending = self.notifier.webhook.stop()
+        self._watch_notify()
+        if pending:
+            self._record({'time': time.strftime('%H:%M:%S'), 'level': '警告',
+                          'task': '外部通知', 'shot': '',
+                          'text': '退出时仍有 %d 条外部通知未获回执' % pending})
+        self.frames.clear()
+        self.alarm_dlg.dismiss()
         if self.tray is not None:
             self.tray.hide()
         QApplication.quit()
+        return True
 
     def _set_tray_icon(self, color, tip=''):
         """托盘图标换成"应用图标 + 状态点"，并把状态写进悬浮提示。
@@ -2942,8 +3110,12 @@ class MainWindow(QMainWindow):
         """
         if self.tray is None:
             return
-        self.tray.setIcon(tray_icon(color))
         n = len(self._pending)
+        if n:
+            color = '#D24B4A'
+        elif color == '#D24B4A':
+            color = '#2E9E5B' if self.worker and self.worker.isRunning() else '#8A8F98'
+        self.tray.setIcon(tray_icon(color))
         if color == '#D24B4A':
             state = '有未确认告警' + ('（%d 条）' % n if n else '')
         elif color == '#2E9E5B':
@@ -2954,19 +3126,12 @@ class MainWindow(QMainWindow):
             [x for x in (tip, state) if x]))
 
     def closeEvent(self, ev):
-        if self.tray is not None and self.tray.isVisible():
+        if not self._exiting and self.tray is not None and self.tray.isVisible():
             self.hide()
             self.tray.showMessage('AGC 盯屏守护', '已最小化到系统托盘，双击图标可恢复',
                                   QSystemTrayIcon.Information, 3000)
             ev.ignore()
-        else:
-            self.stop()
-            try:
-                self.frames.clear()
-            except Exception:
-                pass
-            try:
-                self.alarm_dlg.close()
-            except Exception:
-                pass
+        elif self._quit():
             ev.accept()
+        else:
+            ev.ignore()

@@ -32,6 +32,9 @@ class ExternalSource(FrameSource):
         self._h = 0
 
     def start(self):
+        # 工厂复用单例，上一轮缓存不能充当本轮首帧。
+        self.latest.put(None, 0.0)
+        self._count = 0
         return self
 
     def push(self, frame_bgr, ts=None):

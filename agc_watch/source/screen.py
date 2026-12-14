@@ -14,7 +14,7 @@
              整屏坐标裁，拿到的就是那块的原始像素（见 source/canvas.py）。
     window   只抓指定的某个窗口。被别的窗口挡住也不受影响（PrintWindow），
              适合"不想逐块框、只想盯着 AGC 窗口"的场合。
-             hwnd 在程序重启后会变，因此同时存窗口标题，句柄失效时按标题重绑。
+             句柄、进程和标题都须与选择时一致，失效后需重新选择。
 
 实现说明：
     整屏/区域用 QScreen.grabWindow，不引入 PySide6 之外的依赖；
@@ -35,7 +35,7 @@ class ScreenSource(FrameSource):
     title = '桌面画面'
 
     def __init__(self, index=0, interval=0.2, mode='full', rect=None,
-                 regions=None, hwnd=0, title=''):
+                 regions=None, hwnd=0, title='', pid=0):
         self.index = int(index)
         self.interval = max(0.05, float(interval))
         self.rect = self._norm_rect(rect)
@@ -51,6 +51,7 @@ class ScreenSource(FrameSource):
             mode = 'full'          # 一块都没框就别抓空图，退回整屏
         self.mode = mode if mode in ('full', 'regions', 'window') else 'full'
         self.hwnd = int(hwnd or 0)
+        self.pid = int(pid or 0)
         self.window_title = (title or '').strip()
         self.latest = LatestFrame()
         self.note = ''            # 抓不到时的原因，界面/状态栏会显示
@@ -80,6 +81,7 @@ class ScreenSource(FrameSource):
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
+        self.latest.put(None, 0.0)
 
     # ------------------------------------------------------------------
     def _grab(self):
@@ -89,6 +91,7 @@ class ScreenSource(FrameSource):
             frame = self._grab_screen()
         if frame is None or frame.size == 0:
             self._fails += 1
+            self.latest.put(None, 0.0)
             return
         self._fails = 0
         self.note = ''
@@ -105,20 +108,20 @@ class ScreenSource(FrameSource):
         """
         from PySide6.QtGui import QGuiApplication, QImage
         screens = QGuiApplication.screens()
-        if not screens:
-            self.note = '找不到显示器'
+        if not 0 <= self.index < len(screens):
+            self.note = '找不到指定显示器，请检查连接或重新选择显示器'
             return None
-        scr = screens[self.index] if self.index < len(screens) else screens[0]
+        scr = screens[self.index]
         pm = scr.grabWindow(0)
         if pm.isNull():
-            self.note = '抓屏失败（可能被系统限制）'
+            self.note = '抓屏失败，请检查系统是否允许抓取该显示器'
             return None
         img = pm.toImage().convertToFormat(QImage.Format_RGB888)
         w, h = img.width(), img.height()
         stride = img.bytesPerLine()
         buf = np.frombuffer(img.bits(), dtype=np.uint8)
         if buf.size < stride * h:
-            self.note = '抓屏数据长度异常'
+            self.note = '抓屏数据长度异常，请检查显示器连接并重新启动监测'
             return None
         arr = buf.reshape(h, stride)[:, :w * 3].reshape(h, w, 3)
         frame = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
@@ -137,67 +140,19 @@ class ScreenSource(FrameSource):
 
     # ------------------------------------------------------------------
     def _grab_window(self):
-        hwnd = self.hwnd
-        if not winsnap.is_window(hwnd):
-            # 句柄失效（程序重启/窗口重开）：按标题重新绑定一次
-            alt = winsnap.find_by_title(self.window_title)
-            if not alt:
-                self.note = ('没找到窗口「%s」，可能已关闭或最小化'
-                             % (self.window_title or '未指定'))
-                return None
-            hwnd = self.hwnd = alt
-        frame = winsnap.grab_window(hwnd)
-        if frame is None:
-            frame = self._grab_window_via_screen(hwnd)
-            if frame is None:
-                self.note = '该窗口不支持直接抓取（可能是硬件加速渲染）'
-                return None
-            self.note = ''
-        self.window_title = self.window_title or winsnap.window_title(hwnd)
-        return frame
-
-    def _grab_window_via_screen(self, hwnd):
-        """退路：整屏截图后按窗口位置裁一块。
-
-        窗口被别的窗口挡住时这里会裁到遮挡物，所以只当退路用。
-        坐标换算：GetWindowRect 给的是物理像素，QScreen.geometry 给的是逻辑
-        像素，两者差一个 devicePixelRatio；这里按"该屏幕在物理坐标里的范围"
-        做一次比例映射，混合 DPI 的多屏也能对准。
-        """
-        from PySide6.QtGui import QGuiApplication, QImage
-        r = winsnap.window_rect(hwnd)
-        if not r:
+        target = (self.hwnd, self.pid, self.window_title)
+        if not winsnap.matches_window(*target):
+            self.note = '没找到窗口或窗口身份已变化，请还原窗口或重新选择目标'
             return None
-        rx, ry, rw, rh = r
-        cx, cy = rx + rw / 2.0, ry + rh / 2.0
-        for scr in QGuiApplication.screens():
-            g = scr.geometry()
-            d = float(scr.devicePixelRatio() or 1.0)
-            pl, pt = g.left() * d, g.top() * d
-            pw, ph = g.width() * d, g.height() * d
-            if not (pl <= cx < pl + pw and pt <= cy < pt + ph):
-                continue
-            pm = scr.grabWindow(0)
-            if pm.isNull():
-                return None
-            img = pm.toImage().convertToFormat(QImage.Format_RGB888)
-            iw, ih = img.width(), img.height()
-            stride = img.bytesPerLine()
-            buf = np.frombuffer(img.bits(), dtype=np.uint8)
-            if buf.size < stride * ih:
-                return None
-            arr = buf.reshape(ih, stride)[:, :iw * 3].reshape(ih, iw, 3)
-            frame = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
-            sx, sy = iw / max(1.0, pw), ih / max(1.0, ph)
-            x = int(round((rx - pl) * sx))
-            y = int(round((ry - pt) * sy))
-            w = max(1, int(round(rw * sx)))
-            h = max(1, int(round(rh * sy)))
-            x = max(0, min(x, frame.shape[1] - 1))
-            y = max(0, min(y, frame.shape[0] - 1))
-            return frame[y:y + min(h, frame.shape[0] - y),
-                         x:x + min(w, frame.shape[1] - x)].copy()
-        return None
+        frame = winsnap.grab_window(self.hwnd)
+        if frame is None:
+            # 整屏裁切可能抓到遮挡物，不能作为指定窗口的新帧。
+            self.note = '无法直接抓取窗口，请缩小窗口或检查硬件加速设置'
+            return None
+        if not winsnap.matches_window(*target):
+            self.note = '抓取时窗口身份发生变化，请重新选择目标'
+            return None
+        return frame
 
     # ------------------------------------------------------------------
     def read(self):

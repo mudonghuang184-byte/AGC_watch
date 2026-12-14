@@ -14,8 +14,8 @@
 
   · usb / stream：create_source 后 start()，轮询 read() 直到有帧；
   · replay：直接打开文件读第一帧（比走一轮采集线程快得多）；
-  · screen / external：不预取——桌面模式有自己的一套整屏采集，外部推流没有
-    主动拉取的口子，预取反而会跟它们抢。
+  · screen：仅手动框选指定窗口时读取一帧，不启动桌面定时器；
+  · external：不预取，外部推流没有主动拉取的口子。
 
 两个细节值得写下来：
 
@@ -27,6 +27,7 @@
 
 import threading
 import time
+from copy import deepcopy
 
 from PySide6.QtCore import QObject, Signal
 
@@ -50,62 +51,80 @@ def supports(cfg):
 class FramePrefetch(QObject):
     """后台抓一帧，回来在主线程发 grabbed(帧, 失败原因)。"""
 
-    grabbed = Signal(object, str)     # (bgr ndarray 或 None, 人话原因)
+    grabbed = Signal(int, object, str)     # 请求编号、帧、失败原因
 
     def __init__(self, parent=None):
         super(FramePrefetch, self).__init__(parent)
         self._busy = False
-        self._cancel = False
+        self.generation = 0
+        self._cancel = threading.Event()
         self._thread = None
+        self._pending = None
 
     @property
     def busy(self):
         return self._busy
 
+    @property
+    def waiting(self):
+        return self._busy and not self._cancel.is_set()
+
     def cancel(self):
         """放弃本次预取（用户已经点了开始监测）。"""
-        self._cancel = True
+        self.generation += 1
+        self._cancel.set()
 
     def wait_idle(self, timeout=2.0):
         """等线程退干净。开始监测前必须调：摄像头是独占的。"""
         t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout)
+            if t.is_alive():
+                return False
+        # 预取线程可能已经退出，但设备还卡在底层 read()。
+        if self._pending is not None:
+            if self._pending.stop(timeout=0) is False:
+                return False
+            self._pending = None
+        return True
 
     # ------------------------------------------------------------------
     def grab(self, cfg):
         """发起一次预取。已在取或这套来源不支持预取时返回 False。"""
-        if self._busy or not supports(cfg):
+        src = cfg['source']
+        window = src.get('type') == 'screen' and src['screen']['mode'] == 'window'
+        if self._busy or not (supports(cfg) or window) or not self.wait_idle(0):
             return False
-        src_cfg = dict((cfg or {}).get('source') or {})
+        src_cfg = deepcopy((cfg or {}).get('source') or {})
         self._busy = True
-        self._cancel = False
-        self._thread = threading.Thread(target=self._run, args=(src_cfg,),
+        self._cancel.clear()
+        self.generation += 1
+        self._thread = threading.Thread(target=self._run, args=(src_cfg, self.generation),
                                         name='prefetch')
         self._thread.daemon = True
         self._thread.start()
         return True
 
     # ------------------------------------------------------------------
-    def _run(self, src_cfg):
+    def _run(self, src_cfg, generation):
         frame, err = None, ''
         kind = src_cfg.get('type') or 'usb'
-        src = None
         try:
             if kind == 'replay':
                 frame, err = self._from_file(src_cfg)
+            elif kind == 'screen':
+                src = create_source({'source': src_cfg})
+                frame = src._grab_window()
+                err = src.note
             else:
                 frame, err = self._from_capture(src_cfg, kind)
-        except Exception as exc:                     # 设备被占用、地址写错都在这里
-            err = str(exc)
+        except TimeoutError:
+            err = '预取设备尚未停止，请稍后再试'
+        except Exception:
+            err = '预取画面失败，请检查采集来源和设备占用'
         finally:
-            if src is not None:
-                try:
-                    src.stop()
-                except Exception:
-                    pass
-        self._busy = False
-        self.grabbed.emit(frame, err)
+            self._busy = False
+        self.grabbed.emit(generation, frame, err)
 
     def _from_file(self, src_cfg):
         path = ((src_cfg.get('replay') or {}).get('path') or '').strip()
@@ -119,36 +138,33 @@ class FramePrefetch(QObject):
             if frame is None:
                 frame, _t = rp.read_at(0.0)
             if frame is None:
-                return None, '视频文件读不出画面：%s' % path
+                return None, '视频文件读不出画面，请检查格式和读取权限'
             return frame, ''
         finally:
             if rp is not None:
-                try:
-                    rp.cap.release()
-                except Exception:
-                    pass
+                rp.close()
 
     def _from_capture(self, src_cfg, kind):
         src = create_source({'source': src_cfg})
-        src.start()
-        deadline = time.time() + MAX_WAIT_S
+        self._pending = src
         frame = None
         good = 0
-        while time.time() < deadline:
-            if self._cancel:
-                break
-            f, _ts, _seq = src.read()
-            if f is not None:
-                frame = f
-                good += 1
-                if good >= STABLE_FRAMES:
-                    break
-            time.sleep(POLL_S)
         try:
-            src.stop()
-        except Exception:
-            pass
-        if self._cancel:
+            src.start()
+            deadline = time.monotonic() + MAX_WAIT_S
+            while time.monotonic() < deadline and not self._cancel.is_set():
+                f, _ts, _seq = src.read()
+                if f is not None:
+                    frame = f
+                    good += 1
+                    if good >= STABLE_FRAMES:
+                        break
+                self._cancel.wait(POLL_S)
+        finally:
+            if src.stop() is False:
+                raise TimeoutError('采集设备尚未停止')
+            self._pending = None
+        if self._cancel.is_set():
             return None, ''
         if frame is None:
             what = '摄像头' if kind == 'usb' else '网络流'

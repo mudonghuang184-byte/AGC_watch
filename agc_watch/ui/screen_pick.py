@@ -53,9 +53,9 @@ class ScreenPickDialog(QDialog):
     # ------------------------------------------------------------------
     def _grab(self, index):
         screens = QGuiApplication.screens()
-        if not screens:
+        if not 0 <= index < len(screens):
             return
-        scr = screens[index] if index < len(screens) else screens[0]
+        scr = screens[index]
         self._scr = scr
         self._pm = scr.grabWindow(0)
         g = scr.geometry()
@@ -247,6 +247,18 @@ def pick_region(index=0, parent=None):
     if dlg.exec() == QDialog.Accepted:
         return dlg.result_rect
     return None
+
+
+def pick_screen_task(index=0, parent=None):
+    """整屏模式首框：直接用框选时的原始底图标定，不启动监测。"""
+    dlg = ScreenPickDialog(index=index, parent=parent, multi=False)
+    try:
+        if dlg._pm.isNull():
+            return None, None
+        accepted = dlg.exec() == QDialog.Accepted
+        return (dlg.result_rect if accepted else None), dlg._pm.toImage()
+    finally:
+        dlg.deleteLater()
 
 
 def pick_regions(index=0, parent=None):

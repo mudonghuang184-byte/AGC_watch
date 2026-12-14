@@ -51,6 +51,7 @@ import json
 import os
 import sys
 import time
+import uuid
 
 import cv2
 import numpy as np
@@ -221,6 +222,7 @@ def main():
     win.on_tasks(fake_payload(win.cfg['tasks']))
     win.on_health({'w': 1280, 'h': 720, 'fps': 9.8, 'age': 0.12})
     win.on_event({'time': '16:31:02', 'level': '严重', 'kind': 'freeze', 'check': 'freeze',
+                  'incident': uuid.uuid4().hex, 'action': 'open',
                   'task': '时钟秒位', 'task_id': 't1',
                   'text': '数据卡死：画面 125 秒无变化（判定时长 120 秒）', 'shot': ''})
     win.on_event({'time': '16:31:05', 'level': '警告', 'kind': 'state', 'check': 'state',
@@ -518,9 +520,10 @@ def main():
     # 12) 告警弹窗：点"确认并关闭"就关掉，同一条异常在恢复前不再弹
     win.cfg.setdefault('notify', {})['popup'] = True
     ev_alarm = {'ts': time.time(), 'time': '20:30:00', 'level': '严重',
+                'incident': uuid.uuid4().hex, 'action': 'open', 'scope': 'video',
                 'kind': 'freeze', 'check': 'freeze', 'task_id': 't1',
                 'task': '时钟秒位', 'text': '数据卡死：画面 130 秒无变化', 'shot': ''}
-    win.alarm_dlg.show_alarm(ev_alarm)
+    win.on_event(ev_alarm)
     for _ in range(5):
         app.processEvents()
     shown = win.alarm_dlg.isVisible()
@@ -533,16 +536,16 @@ def main():
     # 父类实现，父类里的 reject() 落到 ack() 上发现 _ev 为空就不再 hide()，
     # Qt 因此 ignore 掉关闭事件 —— 点一次 X 之后弹窗赖着不走，而且按钮和 Esc
     # 也一起失效（只有下一条新告警才能解）。这里钉住 X 生效 + 之后按钮仍可用。
-    win._acked.clear()
-    win.alarm_dlg.show_alarm(ev_alarm)
+    ev_alarm['incident'] = uuid.uuid4().hex
+    win.on_event(ev_alarm)
     for _ in range(3):
         app.processEvents()
     win.alarm_dlg.close()
     for _ in range(3):
         app.processEvents()
-    closed_x = not win.alarm_dlg.isVisible()
-    win._acked.clear()                        # 同一条异常再弹一次（模拟恢复后再异常）
-    win._alarm(ev_alarm)
+    closed_x = not win.alarm_dlg.isVisible() and win._ack_key(ev_alarm) in win._acked
+    ev_alarm['incident'] = uuid.uuid4().hex
+    win.on_event(ev_alarm)
     for _ in range(3):
         app.processEvents()
     win.alarm_dlg.btn_ack.click()             # X 之后按钮不能失灵
@@ -552,14 +555,16 @@ def main():
     acked_log = any(win.table.item(r, LOG_COL_TEXT) is not None
                     and '值班已确认' in win.table.item(r, LOG_COL_TEXT).text()
                     for r in range(win.table.rowCount()))
-    win._alarm(ev_alarm)                      # 同一条再来：已阅标记应挡住弹窗
+    win.on_event(dict(ev_alarm, action='repeat', repeat=True, text='数据卡死：画面 430 秒无变化'))
     for _ in range(3):
         app.processEvents()
     no_repeat = not win.alarm_dlg.isVisible()
     win.on_event({'time': '20:31:00', 'level': '恢复', 'kind': 'freeze',
+                  'incident': ev_alarm['incident'], 'action': 'recover', 'scope': 'video',
                   'task_id': 't1', 'task': '时钟秒位',
                   'text': '画面恢复变化', 'shot': ''})
-    win._alarm(ev_alarm)                      # 恢复后再异常：应重新弹出
+    ev_alarm['incident'] = uuid.uuid4().hex
+    win.on_event(ev_alarm)                    # 恢复后再异常：应重新弹出
     for _ in range(3):
         app.processEvents()
     re_pop = win.alarm_dlg.isVisible()
@@ -568,8 +573,8 @@ def main():
         app.processEvents()
     # 主窗口缩到托盘时也必须弹得出来（弹窗是独立顶层窗口，不挂父窗口）
     win.hide()
-    win._acked.clear()
-    win._alarm(ev_alarm)
+    ev_alarm['incident'] = uuid.uuid4().hex
+    win.on_event(ev_alarm)
     for _ in range(3):
         app.processEvents()
     tray_pop = win.alarm_dlg.isVisible()
@@ -931,7 +936,7 @@ def main():
     print('[19] 状态故障下拉：开关断开=%s 认不出=%s 没上传图=%s  %s'
           % ('是' if _hit('trip', '偏离') else '否',
              '是' if _hit('unknown', '无法确认') else '否',
-             '是' if _hit('absent', '未配置') else '否',
+             '是' if _hit('absent', '未配置', '警告') else '否',
              'PASS' if ok_state_ui else 'FAIL'))
 
     # 20) 用户实测回归：测试台勾"冻结画面"必须真的报出卡死
@@ -1098,6 +1103,7 @@ def main():
     win._pending.clear()
     win._acked.clear()
     evx = {'ts': time.time(), 'time': '21:10:00', 'level': '严重', 'kind': 'freeze',
+           'incident': uuid.uuid4().hex, 'action': 'open', 'scope': 'video',
            'task_id': 't1', 'task': '时钟秒位',
            'text': '数据卡死：画面 126 秒无变化（判定时长 120 秒）', 'shot': ''}
     win.on_event(evx)
@@ -1115,6 +1121,7 @@ def main():
 
     cell_ok = _find_row(evx['text'], '未确认') is not None
     win.on_event({'time': '21:11:00', 'level': '恢复', 'kind': 'freeze',
+                  'incident': evx['incident'], 'action': 'recover', 'scope': 'video',
                   'task_id': 't1', 'task': '时钟秒位',
                   'text': '画面已恢复变化', 'shot': ''})
     kept_ok = len(win._pending) == 1          # 恢复了也要等值班确认

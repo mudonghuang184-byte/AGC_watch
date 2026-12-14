@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout)
 
 from . import KIND_LABELS
+from ..evidence import EvidenceError, checked_shot
 
 
 class AlarmDialog(QDialog):
@@ -38,6 +39,7 @@ class AlarmDialog(QDialog):
         self.setMinimumWidth(460)
         self.setStyleSheet('QDialog{background:#FFFFFF;}')
         self._shot = ''
+        self._snap_dir = None
         self._ev = {}          # 当前展示的事件
         self._placed = False
         self._avoid = []       # 不能被弹窗压住的屏幕矩形（桌面采集区域）
@@ -115,8 +117,7 @@ class AlarmDialog(QDialog):
     def set_pending(self, items, total=None):
         """告诉弹窗"还有哪些告警没确认"，让用户当场就能看到历史。
 
-        items：除本条之外的其它未确认告警；total：当天未确认总条数（含本条）。
-        同一窗口被反复复用时，这行数字就是"今天到底还欠着几条没确认"。
+        items：除本条之外的其它未确认告警；total：留存的未确认总条数（含本条）。
         """
         items = list(items or [])
         total = len(items) if total is None else int(total)
@@ -139,7 +140,7 @@ class AlarmDialog(QDialog):
         self.lbl_pending.setText('\n'.join(lines))
         self.lbl_pending.setVisible(True)
 
-    def show_alarm(self, event, pixmap=None):
+    def show_alarm(self, event, pixmap=None, snap_dir=None):
         self._ev = dict(event or {})
         title = '【%s】%s' % (event.get('level', '报警'),
                              event.get('task') or '监测任务')
@@ -157,14 +158,22 @@ class AlarmDialog(QDialog):
         else:
             self.lbl_evidence.setVisible(False)
             self.lbl_evidence.setText('')
-        self._shot = event.get('shot', '') or ''
-        self.btn_shot.setEnabled(bool(self._shot and os.path.exists(self._shot)))
+        self._shot = ''
+        self._snap_dir = snap_dir
+        message = '无截图'
+        if event.get('shot'):
+            try:
+                self._shot = checked_shot(event['shot'], snap_dir, managed_only=True)
+            except (EvidenceError, OSError) as exc:
+                pixmap = None
+                message = str(exc) if isinstance(exc, EvidenceError) else '请检查截图目录权限'
+        self.btn_shot.setEnabled(bool(self._shot))
 
         if pixmap is not None and not pixmap.isNull():
             self.lbl_shot.setPixmap(pixmap.scaledToWidth(420, Qt.SmoothTransformation))
         else:
             self.lbl_shot.setPixmap(QPixmap())
-            self.lbl_shot.setText('无截图')
+            self.lbl_shot.setText(message)
 
         self.show()
         self._place_once()
@@ -226,6 +235,11 @@ class AlarmDialog(QDialog):
         self._avoid = out
 
     # ------------------------------------------------------------------
+    def dismiss(self):
+        """查看清单或退出程序时只收起弹窗，不触发人工确认。"""
+        self._ev = {}
+        self.hide()
+
     def ack(self):
         """确认：先藏窗口，再（仅在还有内容时）发信号。
 
@@ -233,8 +247,8 @@ class AlarmDialog(QDialog):
         窗口一旦不可隐藏，用户就在屏幕上再也点不掉它（下面 closeEvent 的注释）。
         所以 hide() 无条件执行，_ev 为空只表示"没有需要回传的事件"。
         """
-        ev, self._ev = self._ev, {}
-        self.hide()
+        ev = self._ev
+        self.dismiss()
         if ev:
             self.confirmed.emit(ev)
 
@@ -257,6 +271,17 @@ class AlarmDialog(QDialog):
         self.ack()
         ev.accept()
 
+    def clear_shot(self, message):
+        self._shot = ''
+        self.btn_shot.setEnabled(False)
+        self.lbl_shot.setText(message)
+
     def _open_shot(self):
-        if self._shot and os.path.exists(self._shot):
-            os.startfile(self._shot)
+        if not self._shot:
+            return
+        try:
+            os.startfile(checked_shot(self._shot, self._snap_dir, managed_only=True))
+        except EvidenceError as exc:
+            self.clear_shot(str(exc))
+        except OSError:
+            self.lbl_shot.setText('无法打开截图，请检查目录权限和本机看图程序')

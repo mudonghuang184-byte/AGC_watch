@@ -13,17 +13,20 @@ V3 的关键变化：一个区域可以同时勾选多种判据。
 """
 
 import time
+import uuid
 
 import cv2
 
 from .config import (CHECK_ORDER, KIND_FREEZE, KIND_SHORT, KIND_STATE,
                      KIND_TEXT, KIND_NAMES)
+from .vision import ocr
 from .vision import roi as roi_mod
 from .vision.freeze import ST_BLOCKED, FreezeJudge
 from .vision.tstack import FrameStack
 from .vision.state import (MODE_APPEAR, MODE_REF, ST_ABSENT, ST_DIFF, ST_IN,
                            ST_MATCH, ST_OUT, ST_UNKNOWN, StateJudge)
-from .vision.text import ST_ABSENT, ST_FOUND, ST_IDLE, TextJudge
+from .vision.text import ST_ABSENT as TEXT_ABSENT
+from .vision.text import ST_FOUND, ST_IDLE, ST_UNAVAILABLE, TextJudge
 from .vision.textsnap import TextSnapshot
 
 LEVEL_SERIOUS = '严重'
@@ -55,7 +58,9 @@ class TaskRunner(object):
         self.cooldown = float(task.get('cooldown',
                                        (cfg.get('notify') or {}).get('cooldown', 300)))
         self._last = {}            # (kind, level) -> 上次提醒时间
-        self._live_state = {}      # kind -> ('alarm'|'warn', 说明) 当前异常态
+        self._live_state = {}      # kind -> ('alarm'|'warn', 本轮严重告警 ID 或 None)
+        self.failed = False
+        self.last_success = None
 
         # 独立节拍：状态（压板）与文字（OCR）不必每个采样周期都跑。
         #   压板是保持型状态，1 分钟一条调度指令，改变后一直保持；
@@ -79,6 +84,7 @@ class TaskRunner(object):
         # 以前全局只有一个 T_s，改采样周期等于把所有任务一起改，现场没法
         # "卡死 5 秒看一次、压板 30 秒看一次"。
         self._last_sample = None
+        self.next_sample = None
 
         self.judges = {}
         for kind in CHECK_ORDER:
@@ -152,19 +158,29 @@ class TaskRunner(object):
 
     def set_enabled(self, on):
         self.enabled = bool(on)
+        self._last = {}
+        self._live_state = {}
+        self.reset_evidence()
+
+    def reset_evidence(self):
+        """断流重采样：只清连续证据，保留已发告警及冷却。"""
         for j in self.judges.values():
             if hasattr(j, 'reset'):
                 j.reset()
         if self.snap is not None:
             self.snap.reset()
             self._snap_last = None
-        self._last = {}
-        self._live_state = {}
         self._last_run = {}
         self._held = {}
         self._held_v = {}
         self._last_verdict = None
         self._last_sample = None
+        self.next_sample = None
+        self.last_success = None
+
+    def due(self, now):
+        return self.enabled and self.judges and (
+            self.next_sample is None or now + 1e-9 >= self.next_sample)
 
     def _healthy(self, kind, state):
         """给界面用的三值健康度：True 正常 / False 异常 / None 无法判断。"""
@@ -183,7 +199,7 @@ class TaskRunner(object):
                 # 现场要求：远方压板认不出状态、或压根没上传对应状态图，
                 # 都要当作异常处理（不能只是"无法判断"安静地过去）。
                 return False
-            return None            # 只剩初始化：等去抖
+            return None            # 初始化或状态文字未能核对
         if state == ST_IDLE:
             return True
         if state == ST_FOUND:
@@ -192,7 +208,7 @@ class TaskRunner(object):
 
     def _check_verdict(self, kind, v):
         state = v.get('state', '')
-        if kind == KIND_TEXT and state == ST_ABSENT:
+        if kind == KIND_TEXT and state == TEXT_ABSENT:
             state = 'unconfigured'
         detail = v.get('detail') or ''
         if kind == KIND_FREEZE and not detail:
@@ -247,8 +263,8 @@ class TaskRunner(object):
         if force:
             return False
         every = self._every.get(kind, 0.0)
-        if every <= 0:
-            every = self._T_s
+        if every <= self._T_s:
+            return False
         last = self._last_run.get(kind)
         if last is None or kind not in self._held:
             return False
@@ -260,10 +276,10 @@ class TaskRunner(object):
         # 一直读不出值），无节制地逐帧重判会把回放拖死，所以最多 1 秒一次。
         st = (self._held_v.get(kind) or {}).get('state')
         if st in ('warmup', ST_UNKNOWN, ST_ABSENT):
-            return (now - last) >= min(every, 1.0)
+            return (now - last) < min(every, 1.0)
         return True
 
-    def update(self, frame_bgr, now, stack=None, force=False):
+    def update(self, frame_bgr, now, stack=None, force=False, allow_extra=True):
         """返回 (verdict, [events])。
 
         stack：时域帧缓冲（见 vision/tstack.py）。状态/文字两类判据改吃
@@ -279,9 +295,14 @@ class TaskRunner(object):
         if not self.enabled or not self.judges:
             return self._idle(), []
 
-        if not force and self._last_sample is not None \
-                and (now - self._last_sample) < self._T_s:
+        if not force and not self.due(now):
             return self._held_verdict(now)
+        # 以独立到期点为准，不把上一帧的到达抖动累加到下一次；漏拍不补判旧图。
+        if self.next_sample is None or force:
+            self.next_sample = now + self._T_s
+        else:
+            skipped = int((now + 1e-9 - self.next_sample) // self._T_s)
+            self.next_sample += (skipped + 1) * self._T_s
         self._last_sample = now
 
         roi = roi_mod.crop(frame_bgr, self.rect)
@@ -299,13 +320,13 @@ class TaskRunner(object):
                 v = self._held.get(kind)
                 if v is not None:
                     out[kind] = self._held_v[kind]
-                    self._emit(kind, v, now, events)
                 continue
 
             if kind == KIND_FREEZE:
                 gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
                 v = judge.update(gray, now)
-                v = self._freeze_evidence(roi, v, judge, now, stack, stack_on)
+                if allow_extra:
+                    v = self._freeze_evidence(roi, v, judge, now, stack, stack_on)
             else:
                 src = roi
                 if stack_on:
@@ -314,13 +335,17 @@ class TaskRunner(object):
                     if roi_s is not None and roi_s.size:
                         src = roi_s
                 v = judge.update(src, now)
+            if kind not in self._last_run and kind in self._live_state:
+                # 标在原始结果上，跳帧复用这次结果也不能提前报恢复。
+                v = dict(v, first_after_gap=True)
             self._last_run[kind] = now
             self._held[kind] = v
             out[kind] = self._check_verdict(kind, v)
             self._held_v[kind] = out[kind]
-            self._emit(kind, v, now, events)
 
         verdict = self._aggregate(out)
+        for kind in out:
+            self._emit(kind, self._held[kind], now, events)
         self._last_verdict = verdict
         return verdict, events
 
@@ -558,50 +583,79 @@ class TaskRunner(object):
           下次再异常立刻报，不会被上一轮的 300 秒压住。
         - 提示类（遮挡、状态不确定）只报一次，不按冷却反复打扰。
         """
+        # 识别故障只提示一次，不改上次可信的异常态及其冷却时刻。
+        state = v.get('state')
+        unavailable = (kind, 'unavailable')
+        if state == ST_UNAVAILABLE or (kind == KIND_TEXT and state == TEXT_ABSENT):
+            if unavailable not in self._last:
+                self._last[unavailable] = now
+                events.append({
+                    'ts': now, 'time': time.strftime('%H:%M:%S'), 'level': LEVEL_WARN,
+                    'kind': kind, 'check': kind, 'task_id': self.id,
+                    'scope': self.task.get('scope', ''),
+                    'task': self.name, 'text': v['detail'], 'repeat': False, 'shot': '',
+                })
+            return
+        self._last.pop(unavailable, None)
         live = self._live(kind, v)
         prev = self._live_state.get(kind)
 
         if live is None:
             if prev is not None:
+                if v.get('first_after_gap') or state == 'warmup':
+                    return
+                # 断流后冻结计时从零开始，未到 D 的静止画面并不能证明已恢复。
+                if (kind == KIND_FREEZE and prev[0] == 'alarm'
+                        and not (v.get('evidence') or {}).get('changed')
+                        and (state != 'moving' or v.get('silence', 0) > 0)):
+                    return
                 self._live_state.pop(kind, None)
                 self._last.pop((kind, prev[0]), None)
-                events.append({
+                ev = {
                     'ts': now, 'time': time.strftime('%H:%M:%S'), 'level': LEVEL_RECOVER,
                     'kind': kind, 'check': kind, 'task_id': self.id,
+                    'scope': self.task.get('scope', ''),
                     'task': self.name, 'text': self._recovery_text(kind, v),
                     'shot': '',
-                })
+                }
+                if prev[0] == 'alarm':
+                    ev.update(incident=prev[1], action='recover')
+                events.append(ev)
             return
 
         level, text = live        # level 是 'alarm' / 'warn'
-        self._live_state[kind] = live
         if level == 'warn' and prev is not None:
-            return                # 提示类只在出现时报一次
-        if prev is not None and prev[0] == level and self.cooldown <= 0:
+            return                # 遮挡等提示不能覆盖仍未恢复的严重告警轮次。
+        first = prev is None or prev[0] != level
+        if first:
+            # 同轮的文案、静默秒数、任务名都可能变化，不能作为确认依据。
+            self._live_state[kind] = (level, uuid.uuid4().hex if level == 'alarm' else None)
+        if not first and self.cooldown <= 0:
             return                # 间隔配成 0：只报首报（测试台、脚本用）
 
         key = (kind, level)
         last = self._last.get(key)
-        if prev is not None and prev[0] == level and last is not None \
-                and now - last < self.cooldown:
+        if not first and last is not None and now - last < self.cooldown:
             return
-        first = prev is None or prev[0] != level
         # 冷却按"发现时刻"计，但首报时间回溯到判据真正成立的时刻：
         # 采样周期只决定多久发现一次，不该把报警时间往后推一个 T_s。
         self._last[key] = now
         ts = now
         if first and kind == KIND_FREEZE:
             try:
-                ts = float(v.get('trigger_t') or now)
+                ts = float(v.get('trigger_t', now))
             except (TypeError, ValueError):
                 ts = now
         ev = {
             'ts': ts, 'time': time.strftime('%H:%M:%S', time.localtime(ts)),
             'level': LEVEL_SERIOUS if level == 'alarm' else LEVEL_WARN,
             'kind': kind, 'check': kind, 'task_id': self.id,
+            'scope': self.task.get('scope', ''),
             'task': self.name, 'repeat': (not first),
             'text': text + ('' if first else '（异常仍在持续）'), 'shot': '',
         }
+        if level == 'alarm':
+            ev.update(incident=self._live_state[kind][1], action='open' if first else 'repeat')
         # 卡死报警顺手带上"画面上现在写着什么"：值班不用去翻截图就知道
         # 是哪个值停住了，也便于和现场核对是不是框错了区域。
         if kind == KIND_FREEZE and self.snap is not None and first:
@@ -616,40 +670,101 @@ class TaskRunner(object):
 
 
 class Monitor(object):
-    def __init__(self, cfg, grace_first=False):
+    def __init__(self, cfg):
         self.cfg = cfg
-        # 第一拍"只判不报"：采集方式刚切、配置刚热更新、或刚点了开始监测时，
-        # 画面与判据里的历史状态天然对不上（换了源、换了抓取范围、换了窗口），
-        # 这一拍必然得出"全变了"。让它算一遍把状态机推进到当前画面，
-        # 但把事件丢掉——否则切一次模式就弹一次"压板状态已变"。
-        # 只吞第一拍，第二拍起照常报，不影响"发现即报"。
-        self._grace = bool(grace_first)
         # 时域叠加的帧数：0/1 = 关闭（退回"只看当前帧"的旧行为）。
         # 放在这里而不是每个 TaskRunner 里，是因为帧只该存一份。
         judge_cfg = cfg.get('judge') or {}
         self.stack = FrameStack(int(judge_cfg.get('stack_frames', 5) or 0))
         self.tasks = [TaskRunner(t, cfg) for t in cfg.get('tasks', [])]
 
-    def step(self, frame_bgr, now=None, force=False):
-        now = time.time() if now is None else float(now)
+    def reconfigure(self, cfg):
+        """仅重建改变采样、位置或判据的任务；改名与冷却不抹掉正在持续的异常。"""
+        previous = {t.id: t for t in self.tasks}
+        changed = set(previous)
+        tasks = []
+        global_change = any(self.cfg.get(k) != cfg.get(k) for k in ('judge', 'timing'))
+        for item in cfg.get('tasks', []):
+            old = previous.get(item['id'])
+            if old and not global_change and all(old.task.get(k) == item.get(k)
+                    for k in ('enabled', 'rect', 'T_s', 'checks', 'scope', 'region')):
+                old.name = item.get('name') or old.id
+                old.cooldown = float(item.get('cooldown', cfg.get('notify', {}).get('cooldown', 300)))
+                old.task = item
+                if old._last_verdict:
+                    old._last_verdict['name'] = old.name
+                changed.discard(old.id)
+                tasks.append(old)
+            else:
+                tasks.append(TaskRunner(item, cfg))
+        size = int((cfg.get('judge') or {}).get('stack_frames', 5) or 0)
+        if size != self.stack.size:
+            self.stack = FrameStack(size)
+        self.tasks, self.cfg = tasks, cfg
+        return changed
+
+    def offer(self, frame_bgr, now, *, wall=None):
+        """每张新帧只入栈一次；没有任务到期时不触发判定、存证或刷新。"""
+        if any(t.due(now) for t in self.tasks):
+            return self.step(frame_bgr, now, wall=wall)
+        self.stack.push(frame_bgr, now)
+        return None
+
+    def reset_evidence(self):
+        self.stack.clear()
+        for task in self.tasks:
+            task.reset_evidence()
+
+    def step(self, frame_bgr, now=None, force=False, *, wall=None):
+        """实时判据只用单调秒，wall 对应同一拍的墙钟。单传 now 仍是回放的虚拟时间。"""
+        if now is None:
+            now, wall = time.monotonic(), time.time()
+        else:
+            now = float(now)
+        sample_t = now if wall is None else wall
         self.stack.push(frame_bgr, now)
         results = {}
         events = []
+        sampled = set()
+        routes = {}   # 不跨帧，也不混用同一块区域的原图和时域叠加图
+        start = time.monotonic()
         for t in self.tasks:
-            v, evs = t.update(frame_bgr, now, stack=self.stack, force=force)
-            results[t.id] = v
+            due = force or t.due(now)
+            before = time.monotonic()
+            late = max(0.0, now - (t.next_sample if t.next_sample is not None else now))
+            try:
+                key = (tuple(t.rect), t.use_stack and self.stack.ready())
+                with ocr.share_routes(routes.setdefault(key, {})):
+                    v, evs = t.update(frame_bgr, now, stack=self.stack, force=force,
+                                      allow_extra=force or before - start < t._T_s)
+                if due and t.enabled and t.judges:
+                    sampled.add(t.id)
+                    t.failed = False
+                    t.last_success = sample_t
+                    v.update(sample_t=sample_t, elapsed_ms=round((time.monotonic() - before) * 1000, 2),
+                             late_s=round(late + before - start, 3))
+            except Exception as exc:
+                # 每个任务独立退化；不把上拍健康值或异常中途的半成品带到下一拍。
+                reason = '判据执行失败（%s），请检查区域和判据配置' % type(exc).__name__
+                v = t._unusable(reason)
+                evs = [] if t.failed else [dict(ts=now, time=time.strftime('%H:%M:%S'),
+                    level=LEVEL_WARN, task=t.name, task_id=t.id, kind='judge', text=reason, shot='')]
+                t.failed = True
+                t.reset_evidence()
+                t.next_sample = now + t._T_s
+                t._last_verdict = v
+            results[t.id] = dict(v, last_success=t.last_success)
             events.extend(evs)
-        if self._grace and not force:
-            self._grace = False
-            events = []
-        return {'t': now, 'tasks': results, 'events': events}
+        if wall is not None:
+            for ev in events:
+                # 保留卡死判据从采样点回溯到触发点的秒数，不将单调时钟写入日志。
+                ev['ts'] = wall - (now - ev['ts'])
+                ev['time'] = time.strftime('%H:%M:%S', time.localtime(ev['ts']))
+        # 卡死、状态判据自行预热；首帧可信命中和配置警告不能在登记后丢弃。
+        return {'t': sample_t, 'tasks': results, 'events': events, 'sampled': sampled}
 
     def tick(self):
-        """采集循环该以多快的节拍把帧喂进来。
-
-        V8 起每条任务有自己的 T_s，判据自己按 T_s 节流；采集循环只需要按
-        "最快那条任务"的节拍走，慢了就会让 T_s 小的任务缺采样。
-        """
+        """最短采样周期，用作断流阈值的基准；调度由 offer 按各任务到期点决定。"""
         ts = [t._T_s for t in self.tasks if t.enabled and t.judges]
         return min(ts) if ts else 5.0
 

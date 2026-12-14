@@ -14,14 +14,18 @@ import time
 from collections import deque
 
 import cv2
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread, Qt, Signal
 from PySide6.QtGui import QImage
 
-from ..config import KIND_FREEZE
+from ..config import KIND_FREEZE, _valid_rect
+from ..evidence import EvidenceError, save_snapshot
 from ..runner import Monitor
+from ..source.base import FrameFreshness
 from ..source.replay import ReplaySource
 from ..vision import pairshot
 from ..vision import roi as roi_mod
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def to_qimage(frame_bgr):
@@ -32,6 +36,7 @@ def to_qimage(frame_bgr):
 
 class MonitorWorker(QThread):
     frame_ready = Signal(QImage)
+    preview_ready = Signal()
     tasks_ready = Signal(dict)
     event_ready = Signal(dict)
     health = Signal(dict)
@@ -45,8 +50,15 @@ class MonitorWorker(QThread):
         self._source = source
         self._replay = dict(replay) if replay else None
         self._events_dir = events_dir
-        self._running = False
+        self._running = True
         self._lock = threading.Lock()
+        # 原图和伴随状态在生产线程内覆盖，排入 GUI 的只有一个无参数唤醒。
+        self._preview = {}
+        self._preview_epoch = 0
+        self._queued_epoch = None
+        self.frame_ready.connect(self._preview_frame, Qt.DirectConnection)
+        self.health.connect(self._preview_health, Qt.DirectConnection)
+        self.replay_state.connect(self._preview_replay, Qt.DirectConnection)
         self._rebuild = True
         self._hist = {}
         self._device_reported = False
@@ -57,9 +69,8 @@ class MonitorWorker(QThread):
         self._rp_pos = 0.0            # 当前虚拟播放位置（秒）
         self._rp_dur = 0.0
         self._rp_src = None
-        # 卡死对比图要用"上一次采样帧"（整帧，1080p 约 6MB，只留一份）
-        self._prev_frame = None
-        self._prev_time = ''
+        # 任务的采样周期可能不同；各自只留一张原始大小的 ROI 和采样墙钟。
+        self._prev_rois = {}
 
     # ------------------------------------------------------------------
     def update_config(self, cfg):
@@ -68,7 +79,39 @@ class MonitorWorker(QThread):
             self._rebuild = True
 
     def stop(self):
-        self._running = False
+        with self._lock:
+            self._running = False
+            self._preview.clear()
+
+    def _preview_frame(self, image):
+        self._queue_preview('frame', image)
+
+    def _preview_health(self, health):
+        self._queue_preview('health', health)
+
+    def _preview_replay(self, state):
+        self._queue_preview('replay', state)
+
+    def _queue_preview(self, key, value):
+        with self._lock:
+            if not self._running or self._rp_seek is not None:
+                return
+            self._preview[key] = value
+            if self._queued_epoch is not None:
+                return
+            self._queued_epoch = self._preview_epoch
+        self.preview_ready.emit()
+
+    def take_preview(self):
+        with self._lock:
+            if not self._preview or self._queued_epoch == self._preview_epoch:
+                data, self._preview = self._preview, {}
+                self._queued_epoch = None
+                return data
+            # 断流前的唤醒排在离线清屏之前；复连图必须等清屏和恢复事件先处理完。
+            self._queued_epoch = self._preview_epoch
+        self.preview_ready.emit()
+        return {}
 
     # ------------------------------------------------------------------
     # 回放控制接口（界面线程调用）
@@ -78,6 +121,7 @@ class MonitorWorker(QThread):
         with self._lock:
             self._rp_seek = max(0.0, float(seconds))
             self._rp_paused = False
+            self._preview.clear()
 
     def replay_pause(self, on=True):
         with self._lock:
@@ -112,47 +156,25 @@ class MonitorWorker(QThread):
                 return self._cfg, False
             return copy.deepcopy(self._cfg), True
 
-    def _snapshot(self, frame, tag, cfg, rect=None):
-        """存一张报警截图。
-
-        rect 给了就**只存这块框选区域**（V8，现场要求）：报警截图是给值班
-        核对用的台账，整屏里那些聊天窗口、文件夹列表不该一起入档，也不该
-        让人再去放大找"到底框的是哪一块"。所有采集模式都走这一条路
-        （视频/整屏/多区域/窗口的坐标都归一化到 0~1，裁法完全一致）。
-        """
-        img = frame
-        if rect is not None and img is not None:
-            try:
-                img = roi_mod.crop(img, rect)
-            except Exception:
-                img = frame
-        return self._save_img(img, tag, cfg)
+    def _reconfigure(self, monitor, cfg):
+        for tid in monitor.reconfigure(cfg):
+            self._hist.pop(tid, None)
+            self._prev_rois.pop(tid, None)
 
     def _save_img(self, img, tag, cfg):
         """把一张已经处理好的图存成 jpg（对比图走这里，不再二次裁剪）。"""
-        if not (cfg.get('store') or {}).get('save_snapshot', True):
-            return ''
         if img is None or getattr(img, 'size', 0) == 0:
-            return ''
-        d = (cfg.get('store') or {}).get('dir') or self._events_dir
-        if not os.path.isabs(d):
-            d = os.path.join(os.path.dirname(os.path.dirname(
-                os.path.dirname(os.path.abspath(__file__)))), d)
-        if not os.path.isdir(d):
-            os.makedirs(d)
-        safe = ''.join(ch for ch in (tag or 'event') if ch not in '\\/:*?"<>|')
-        name = time.strftime('%Y%m%d_%H%M%S') + '_' + safe + '.jpg'
-        path = os.path.join(d, name)
-        try:
-            ok, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-            if ok:
-                buf.tofile(path)
-                return path
-        except Exception:
-            pass
-        return ''
+            raise ValueError('报警截图区域为空')
+        store = cfg.get('store') or {}
+        return save_snapshot(img, store.get('dir', self._events_dir), tag, quality=88,
+                             root=ROOT, log_dir=store.get('log_dir', 'logs'))
 
     def _device_event(self, text, level='警告'):
+        if level == '警告':
+            self._prev_rois.clear()
+            with self._lock:
+                self._preview.clear()
+                self._preview_epoch += 1
         self.event_ready.emit({'time': time.strftime('%H:%M:%S'), 'ts': time.time(),
                                'level': level, 'kind': 'device', 'task': '采集',
                                'task_id': '', 'text': text, 'shot': ''})
@@ -165,7 +187,7 @@ class MonitorWorker(QThread):
                 return t
         return None
 
-    def _freeze_pair(self, frame, cfg, ev, prev_frame, prev_time, cur_time=''):
+    def _freeze_pair(self, frame, rect, ev, cur_time):
         """卡死报警：把"上一次采样 / 本次采样"按同一块 ROI 拼成对比图。
 
         为什么不用单张：卡死这件事的结论就是"这两次之间没变"，
@@ -178,56 +200,84 @@ class MonitorWorker(QThread):
         这正是"上次采样和本次采样时间显示一样"的根因。报警成立时刻
         由日志的 ev['time'] 单独承载，不占对比图的采样角标。
         """
-        t = self._task_of(cfg, ev)
-        rect = (t or {}).get('rect') or ev.get('rect') or [0, 0, 1, 1]
         cur = roi_mod.crop(frame, rect)
-        prev = roi_mod.crop(prev_frame, rect) if prev_frame is not None else None
+        prev, prev_time = self._prev_rois.get(ev['task_id'], (None, ''))
+        if prev is not None and prev.shape != cur.shape:
+            prev, prev_time = None, ''
         return pairshot.make_pair(prev, cur,
-                                  prev_time=prev_time or '',
-                                  cur_time=cur_time or ev.get('time') or '',
+                                  prev_time=prev_time, cur_time=cur_time,
                                   ratio=ev.get('ratio'))
 
-    def _judge(self, monitor, frame, now, cfg):
-        res = monitor.step(frame, now)
+    def _remember_freeze_samples(self, frame, res, stamp):
+        for tid in res['sampled']:
+            verdict = res['tasks'][tid]
+            if KIND_FREEZE not in verdict['checks']:
+                continue
+            self._prev_rois.pop(tid, None)
+            try:
+                roi = roi_mod.crop(frame, verdict['rect'])
+                if roi.size:
+                    self._prev_rois[tid] = roi.copy(), stamp
+            except Exception as exc:
+                self.failed.emit('无法保留卡死对比图（%s），请检查任务区域和可用内存'
+                                 % type(exc).__name__)
+
+    def _judge(self, monitor, frame, now, cfg, wall=None):
+        saving = (cfg.get('store') or {}).get('save_snapshot', True)
+        if not saving:
+            self._prev_rois.clear()
+        res = monitor.offer(frame, now, wall=wall)
+        if res is None:
+            return None
         # 本拍采样时刻（墙钟）：对比图的"本次采样"角标与下次的"上次采样"同源，
         # 这样两侧只差一个采样周期，不会因回溯 trigger_t 而撞成同一秒。
-        stamp = time.strftime('%H:%M:%S')
-        for tid, v in res['tasks'].items():
+        stamp = time.strftime('%H:%M:%S', time.localtime(wall))
+        for tid in res['sampled']:
+            v = res['tasks'][tid]
             self._hist.setdefault(tid, deque(maxlen=180)).append(v.get('ratio', 0.0))
         self.tasks_ready.emit({
-            't': now,
+            't': now if wall is None else wall,
             'tasks': res['tasks'],
             'history': dict((k, list(v)) for k, v in self._hist.items()),
         })
         for ev in res['events']:
+            if self._replay:
+                # 文件偏移不是 Unix 时间；记录演练发生的墙钟时刻并保留媒体秒。
+                ev.update(source='replay', media_t='%.3f' % ev['ts'],
+                          ts=time.time(), time=stamp)
             # 只给"首次报警"和"警告"存图：恢复事件与重复提醒再存一张会迅速堆满磁盘，
             # 而且翻图时全是同一幅画面，反而把真正的异常淹掉。
             need = (ev.get('level') in ('严重', '警告') and not ev.get('repeat')
                     and ev.get('kind') != 'device')
-            if not need:
+            if not need or not saving:
                 ev['shot'] = ''
                 self.event_ready.emit(ev)
                 continue
-            tag = ev.get('task') or ev.get('task_id') or 'event'
-            if ev.get('kind') == KIND_FREEZE:
-                img = self._freeze_pair(frame, cfg, ev, self._prev_frame,
-                                        self._prev_time, cur_time=stamp)
-                # 对比图不按 rect 再裁一次（它本身就是两块 ROI 拼好的）
-                ev['shot'] = self._save_img(img, tag, cfg)
-            else:
-                t = self._task_of(cfg, ev)
-                ev['shot'] = self._snapshot(frame, tag, cfg,
-                                            rect=(t or {}).get('rect'))
+            # 裁剪或保存失败时仍交付告警，绝不改存整帧。
+            try:
+                task = self._task_of(cfg, ev)
+                rect = task.get('rect') if task else None
+                if not _valid_rect(rect):
+                    raise ValueError('任务区域无效')
+                if ev.get('kind') == KIND_FREEZE:
+                    img = self._freeze_pair(frame, rect, ev, stamp)
+                else:
+                    img = roi_mod.crop(frame, rect)
+                ev['shot'] = self._save_img(img, task['id'], cfg)
+            except EvidenceError as exc:
+                ev['shot'] = ''
+                self.failed.emit('未保存报警截图：%s' % exc)
+            except Exception as exc:
+                ev['shot'] = ''
+                self.failed.emit('未保存报警截图（%s），请检查任务区域、目录权限和磁盘空间'
+                                 % type(exc).__name__)
             self.event_ready.emit(ev)
-        # 本次采样帧留到下一次判定用（卡死对比图的"上一次采样"）
-        self._prev_frame = frame.copy() if frame is not None else None
-        # 与本拍"本次采样"角标用同一个 stamp，保证两侧同一时钟、只差一个采样周期
-        self._prev_time = stamp
+        if saving:
+            self._remember_freeze_samples(frame, res, stamp)
         return res
 
     # ------------------------------------------------------------------
     def run(self):
-        self._running = True
         try:
             if self._replay:
                 self._run_replay()
@@ -235,10 +285,17 @@ class MonitorWorker(QThread):
                 self._run_live()
         except Exception as exc:            # 线程内异常必须上报，否则界面只会"静止"
             self.failed.emit('采集线程异常：%s' % exc)
+        finally:
+            self._prev_rois.clear()
+            if self._rp_src is not None:
+                self._rp_src.close()
+                self._rp_src = None
 
     def _run_replay(self):
         path = self._replay.get('path')
         with self._lock:
+            if not self._running:
+                return
             speed = self._rp_speed
         try:
             src = ReplaySource(path)
@@ -252,17 +309,14 @@ class MonitorWorker(QThread):
             self._rp_pos = 0.0
 
         cfg, _ = self._current_cfg()
-        # grace_first：刚起来/刚换采集方式的那一拍只判不报，见 runner.Monitor。
-        monitor = Monitor(cfg, grace_first=True)
-        # V8：每条任务有自己的采样时间，循环按"最快那条"的节拍喂帧，
-        # 任务内部再按自己的 T_s 决定判不判（见 TaskRunner.update 的采样闸）。
-        T_s = monitor.tick()
-
+        monitor = Monitor(cfg)
         # 判据按虚拟时刻 t 判定，与视频真实帧号无关：进度条拖到哪，
         # 判定就从那一刻重新起算，不会把"跳过的空白"算成静默时长。
         play_t = 0.0          # 下一帧的虚拟时刻
         n = 0
-        last_emit = 0.0
+        last_emit = -1.0
+        last_pause = None
+        unshown = None
 
         while self._running:
             with self._lock:
@@ -273,12 +327,15 @@ class MonitorWorker(QThread):
 
             # 1) 处理跳转：定位到该秒，重新起算判据状态
             if seek is not None:
+                unshown = None
+                self._hist.clear()
+                self._prev_rois.clear()
                 target = max(0.0, min(seek, max(0.0, dur - 1e-3)))
                 if not src.seek(target):
                     self.event_ready.emit({
                         'time': time.strftime('%H:%M:%S'), 'ts': time.time(),
                         'level': '信息', 'kind': 'info', 'task': '回放',
-                        'task_id': '', 'text': '该位置无法定位，已回到起点', 'shot': ''})
+                        'source': 'replay', 'task_id': '', 'text': '该位置无法定位，已回到起点', 'shot': ''})
                     target = 0.0
                     src.seek(target)
                 play_t = target
@@ -287,12 +344,14 @@ class MonitorWorker(QThread):
                 frame, _ = src.read_at(play_t)
                 if frame is not None:
                     self.frame_ready.emit(to_qimage(frame))
+                    last_emit = time.monotonic()
                 # 关键：跳转后立刻更新"当前播放位置"。否则界面拖到 60s、
                 # 紧接着一暂停，界面会拿旧的 0.0 把进度条弹回开头。
                 with self._lock:
                     self._rp_pos = play_t
-                self.replay_state.emit({'t': play_t, 'dur': dur,
-                                        'playing': not paused, 'speed': speed})
+                if not paused:
+                    self.replay_state.emit({'t': play_t, 'dur': dur,
+                                            'playing': True, 'speed': speed})
                 # 定到目标帧后，下一轮从下一帧继续
                 src.seek(play_t)
 
@@ -300,36 +359,42 @@ class MonitorWorker(QThread):
             if paused:
                 with self._lock:
                     pos = self._rp_pos
-                self.replay_state.emit({'t': pos, 'dur': dur,
-                                        'playing': False, 'speed': speed})
+                if unshown is not None:
+                    self.frame_ready.emit(to_qimage(unshown))
+                    unshown = None
+                if last_pause != (pos, speed):
+                    last_pause = (pos, speed)
+                    self.replay_state.emit({'t': pos, 'dur': dur,
+                                            'playing': False, 'speed': speed})
                 self.msleep(80)
                 continue
+            last_pause = None
 
             # 3) 顺序推进：每次读一帧，按倍速节流
             frame, frame_t = src.read_next()
-            if frame is None:
+            if not self._running or frame is None:
                 break
             with self._lock:
                 self._rp_pos = frame_t
 
             cfg, rebuild = self._current_cfg()
             if rebuild:
-                monitor = Monitor(cfg, grace_first=True)
-                T_s = monitor.tick()
+                self._reconfigure(monitor, cfg)
 
-            # 预览刷新率限制在 ~12fps，避免把 UI 线程的信号队列灌满
-            now = time.time()
+            # 只限制预览转换频率；暂停或结束时补上最后一张未展示的原帧。
+            now = time.monotonic()
             if now - last_emit >= 0.08:
                 last_emit = now
+                unshown = None
                 self.frame_ready.emit(to_qimage(frame))
                 self.replay_state.emit({'t': frame_t, 'dur': dur,
                                         'playing': True, 'speed': speed})
+            else:
+                unshown = frame
 
-            # 判据节拍：虚拟时钟每跨过 T_s 采样一次
-            if play_t <= frame_t + 1e-9:
-                self._judge(monitor, frame, frame_t, cfg)
+            # 每张解码帧入栈，按任务各自的到期点判定。
+            if self._judge(monitor, frame, frame_t, cfg) is not None:
                 n += 1
-                play_t = frame_t + T_s
 
             # 按倍速节流：speed=1 为原速，speed=4 为 4 倍速
             step_ms = (1.0 / max(1e-6, src.fps)) * 1000.0 / speed
@@ -342,10 +407,13 @@ class MonitorWorker(QThread):
         # 收尾：把最终位置报给界面，并提示回放结束
         with self._lock:
             pos = self._rp_pos
-        self.replay_state.emit({'t': pos, 'dur': dur, 'playing': False, 'speed': speed})
+        if unshown is not None and self._running:
+            self.frame_ready.emit(to_qimage(unshown))
+        if last_pause != (pos, speed):
+            self.replay_state.emit({'t': pos, 'dur': dur, 'playing': False, 'speed': speed})
         self.event_ready.emit({'time': time.strftime('%H:%M:%S'), 'ts': time.time(),
                                'level': '信息', 'kind': 'info', 'task': '回放',
-                               'task_id': '', 'text': '回放结束，共 %d 个采样点' % n,
+                               'source': 'replay', 'task_id': '', 'text': '回放结束，共 %d 个采样点' % n,
                                'shot': ''})
 
 
@@ -354,40 +422,48 @@ class MonitorWorker(QThread):
             self.failed.emit('没有可用的采集来源')
             return
         cfg, _ = self._current_cfg()
-        monitor = Monitor(cfg, grace_first=True)
-        # V8：每条任务有自己的采样时间，循环按"最快那条"的节拍喂帧，
-        # 任务内部再按自己的 T_s 决定判不判（见 TaskRunner.update 的采样闸）。
+        monitor = Monitor(cfg)
+        # 最快任务的周期仅用来计算断流阈值。
         T_s = monitor.tick()
-        last_sample = 0.0
-        last_preview = 0.0
+        last_preview = -1.0
         frames = 0
-        t0 = time.time()
-        offline = False
+        t0 = time.monotonic()
+        offline = ''
+        freshness = FrameFreshness()
 
         while self._running:
-            now = time.time()
             cfg, rebuild = self._current_cfg()
             if rebuild:
-                monitor = Monitor(cfg, grace_first=True)
+                self._reconfigure(monitor, cfg)
                 T_s = monitor.tick()
 
-            frame, ts, _ = self._source.read()
-            if frame is None:
-                if not offline:
-                    offline = True
-                    self._device_event('尚未取到画面，正在等待来源（%s）'
-                                       % self._source.describe())
+            frame, ts, seq = self._source.read()
+            if not self._running:
+                break
+            now, wall = time.monotonic(), time.time()
+            state = freshness.check(frame, ts, seq, wall, 3 * T_s)
+            if state == 'offline':
+                reason = getattr(self._source, 'note', '') or '未收到新鲜画面，请检查采集来源'
+                if offline != reason:
+                    offline = reason
+                    self._device_event('已暂停判定：' + reason)
                 self.msleep(200)
                 continue
-
-            age = max(0.0, now - ts) if ts else 0.0
-            if age > 3 * T_s:
-                if not offline:
-                    offline = True
-                    self._device_event('画面连续 %.0f 秒未更新，判定断流，正在重连' % age)
-            elif offline:
-                offline = False
-                self._device_event('画面已恢复', level='恢复')
+            if state == 'duplicate':
+                self.msleep(20)
+                continue
+            if offline or state == 'gap':
+                # 缺帧期间没有判据证据：不能计为静止，也不能跨断流拼对比图。
+                monitor.reset_evidence()
+                self._hist.clear()
+                self._prev_rois.clear()
+                last_preview = -1.0
+                frames, t0 = 0, now
+                if offline:
+                    self._device_event('已收到新画面，重新采样', level='恢复')
+                    offline = ''
+                else:
+                    self._device_event('采样间隔过长，已重新建立画面基线', level='信息')
 
             if now - last_preview >= 0.1:
                 last_preview = now
@@ -395,10 +471,8 @@ class MonitorWorker(QThread):
                 frames += 1
                 self.health.emit({'w': frame.shape[1], 'h': frame.shape[0],
                                   'fps': frames / max(0.1, now - t0),
-                                  'age': age, 'source': self._source.describe()})
+                                  'age': freshness.age, 'source': self._source.describe()})
 
-            if now - last_sample >= T_s:
-                last_sample = now
-                self._judge(monitor, frame, now, cfg)
+            self._judge(monitor, frame, now, cfg, wall)
 
             self.msleep(20)

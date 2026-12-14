@@ -23,6 +23,11 @@ PNG_PATH = os.path.join(ROOT, 'assets', 'agc_256.png')
 SIZES = (16, 24, 32, 48, 64, 128, 256)
 
 
+def tool_icon(name):
+    """随程序分发的 Lucide 矢量图标，交给 Qt 按屏幕 DPI 绘制。"""
+    return QIcon(os.path.join(os.path.dirname(__file__), 'icons', name + '.svg'))
+
+
 def draw(size=256):
     """按给定边长绘制图标，返回 QPixmap（带透明边）。"""
     s = float(size)

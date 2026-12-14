@@ -47,6 +47,7 @@ import numpy as np
 from . import appearance
 from . import refcmp
 from . import blob
+from .text import ST_FOUND, ST_IDLE, ST_UNAVAILABLE, TextJudge
 
 ST_WARMUP = 'warmup'
 ST_IN = '投入'
@@ -199,22 +200,18 @@ class StateJudge(object):
         if not self.hint_keyword:
             return None, ''
         if self._hint_judge is None:
-            from .text import ST_ABSENT as TEXT_ABSENT
-            from .text import ST_FOUND as TEXT_FOUND
-            from .text import TextJudge
             self._hint_judge = TextJudge(name=self.name, mode='ocr',
                                          keyword=self.hint_keyword,
-                                         fuzzy=self.hint_fuzzy)
-            self._t_found, self._t_absent = TEXT_FOUND, TEXT_ABSENT
+                                         fuzzy=self.hint_fuzzy, state_mode=True)
         try:
             v = self._hint_judge.update(roi)
         except Exception:
             return None, ''
         text = (v.get('text') or '').strip()
         st = v.get('state')
-        if st == self._t_absent:
+        if st not in (ST_FOUND, ST_IDLE):
             return None, text
-        return (st == self._t_found), text
+        return (st == ST_FOUND), text
 
     def _classify_appear(self, roi):
         """外观基线 + （可选）正确状态图片 + 状态文字，三通道联合表决。
@@ -289,6 +286,10 @@ class StateJudge(object):
                          % ('与图片都正常' if self.use_ref else '没变',
                             htext or self.hint_keyword))
             return ST_DIFF
+
+        if self.hint_keyword and hit is None:
+            self.note = '状态文字未能核对，请检查 OCR 和框选范围'
+            return ST_UNAVAILABLE
 
         tail = ('；' + ref_txt) if ref_txt else ''
         if hit is False:
@@ -376,6 +377,11 @@ class StateJudge(object):
         if self.raw == ST_ABSENT:
             self.state = ST_ABSENT
             return self._verdict(now, ST_ABSENT, alarm=False)
+
+        # 缺证据会中断连续计数，但不能改写上次可信状态。
+        if self.raw == ST_UNAVAILABLE:
+            self._cand_n = 0
+            return self._verdict(now, ST_UNAVAILABLE, alarm=False)
 
         if self._n <= self.warmup_samples:
             self.state = ST_WARMUP
