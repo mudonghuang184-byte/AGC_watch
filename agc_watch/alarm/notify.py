@@ -215,6 +215,19 @@ class WebhookChannel(object):
             self.last_error = '%s %s' % (time.strftime('%H:%M:%S'), exc)
 
 
+def ntfy_topic(url):
+    """只取 topic 名（手机 App 里要订阅的那串字符）。
+
+    现场最容易错的地方不在软件，而在手机：手敲 topic 时把 test 打成 text
+    这种，服务器上两边的消息各自都在、谁都看不出错——所以界面要能把主题名
+    直接复制出来粘过去，而不是让人照着截图敲。
+    """
+    try:
+        return _split_ntfy_url(normalize_url(url))[1]
+    except Exception:
+        return ''
+
+
 def _split_ntfy_url(url):
     """从 'https://host:port/topic' 拆出 (根地址, topic)。
 

@@ -10,14 +10,14 @@ import threading
 import time
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog,
                                QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                                QMessageBox, QPushButton, QSpinBox,
                                QStackedWidget, QTabWidget, QVBoxLayout,
                                QWidget)
 
-from ..alarm.notify import check_url, looks_ntfy, normalize_url
+from ..alarm.notify import check_url, looks_ntfy, normalize_url, ntfy_topic
 from ..config import MIN_COOLDOWN, save_config
 from ..source import SOURCE_TYPES
 from ..source.stream import VENDOR_TEMPLATES, probe_stream
@@ -454,7 +454,20 @@ class SettingsDialog(QDialog):
         self.ed_hook = QLineEdit()
         self.ed_hook.setPlaceholderText(
             '群机器人地址，或 ntfy 的 https://ntfy.sh/随机topic；留空则不发外部通知')
-        form.addRow('Webhook', self.ed_hook)
+        # 主题名单独给一个复制按钮：手机端订阅要"一字不差"，手敲 test→text
+        # 这种错误软件这边完全正常、手机上永远收不到，也查不出来。
+        self.btn_copy_topic = QPushButton('复制主题名')
+        self.btn_copy_topic.setToolTip(
+            '把 ntfy 主题名（如 agc-test-8k3m9p2x）复制到剪贴板。\n'
+            '手机上 ntfy App 里"订阅主题"时粘贴进去，不要手敲：\n'
+            '少一个字母、test 打成 text，服务器两端都正常，手机就是收不到。')
+        self.btn_copy_topic.clicked.connect(self._copy_topic)
+        row_hook = QHBoxLayout()
+        row_hook.setContentsMargins(0, 0, 0, 0)
+        row_hook.setSpacing(6)
+        row_hook.addWidget(self.ed_hook, 1)
+        row_hook.addWidget(self.btn_copy_topic)
+        form.addRow('Webhook', row_hook)
 
         self.cmb_hook_kind = QComboBox()
         self.cmb_hook_kind.addItem('企业微信群机器人', 'wecom')
@@ -639,10 +652,24 @@ class SettingsDialog(QDialog):
                              % time.strftime('%H:%M:%S'))
         return True
 
+    def _copy_topic(self):
+        """复制 ntfy 主题名。手机上要订阅的就是这一串，粘贴别手敲。"""
+        topic = ntfy_topic(self.ed_hook.text())
+        if not topic:
+            self._hook_state('地址里还没有 topic —— 应该是 https://ntfy.sh/主题名',
+                             bad=True)
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(topic)
+        self._hook_state('已复制主题名「%s」—— 手机 ntfy App 里订阅时粘贴这一串，'
+                         '一个字母都不能差' % topic)
+
     def _on_hook_kind(self):
         """令牌框只在 ntfy 通道显示，其余通道不打扰。"""
         is_ntfy = self.cmb_hook_kind.currentData() == 'ntfy'
         self.ed_ntfy_token.setVisible(is_ntfy)
+        self.btn_copy_topic.setVisible(is_ntfy)
         # QFormLayout 里隐藏控件会自动收起对应 label 行，不用手动处理
 
     def _test_webhook(self):
@@ -680,8 +707,14 @@ class SettingsDialog(QDialog):
             return
         saved = bool(getattr(self, '_test_saved', False))
         if ch.sent:
-            tip = ('已发送成功 · 到手机 ntfy App 确认是否收到'
-                   if ch.kind == 'ntfy' else '已发送成功 · 到群里确认是否收到')
+            if ch.kind == 'ntfy':
+                topic = ntfy_topic(ch.url)
+                # 服务器收下了就说明"发"这一段全通了，剩下的只能是手机订阅名
+                tip = ('已送达服务器 · 主题「%s」—— 手机没响就去 App 里核对订阅的主题名'
+                       '是否一字不差（test 打成 text 这种最常见），'
+                       '或用左边的「复制主题名」粘过去重新订阅' % topic)
+            else:
+                tip = '已发送成功 · 到群里确认是否收到'
             if saved:
                 self._hook_state('已保存并发送 · ' + tip)
             else:

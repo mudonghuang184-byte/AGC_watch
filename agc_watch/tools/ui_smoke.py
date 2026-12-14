@@ -1854,6 +1854,36 @@ def main():
           % ('是' if ok_nohide else '否', '是' if ok_avoid else '否',
              'PASS' if (ok_nohide and ok_avoid) else 'FAIL'))
 
+    # 37 复制主题名：手机端订不到通知的头号原因是**主题名敲错**（现场真发生过
+    #   agc-test 订成 agc-text），两端都正常、软件也报发送成功，全靠肉眼比对。
+    #   所以主题名要能一键复制，且只在 ntfy 通道出现（企微/钉钉没有主题概念）。
+    from ..ui.settings_dialog import SettingsDialog as _SD37
+    ok_copy = ok_hide37 = False
+    try:
+        sdlg37 = _SD37(win.cfg, autostart=False, cfg_path='')
+        sdlg37.cmb_hook_kind.setCurrentIndex(
+            sdlg37.cmb_hook_kind.findData('ntfy'))
+        sdlg37.ed_hook.setText('https://ntfy.sh/agc-test-8k3m9p2x')
+        app.processEvents()
+        # 用 isHidden：通知页不在当前 tab，祖先被 QStackedWidget 藏着，
+        # isVisible/isVisibleTo 会恒为 False，只能看"有没有被显式藏起来"。
+        shown37 = not sdlg37.btn_copy_topic.isHidden()
+        sdlg37._copy_topic()
+        got37 = QApplication.clipboard().text()
+        ok_copy = shown37 and got37 == 'agc-test-8k3m9p2x'
+        sdlg37.cmb_hook_kind.setCurrentIndex(
+            sdlg37.cmb_hook_kind.findData('wecom'))
+        app.processEvents()
+        ok_hide37 = sdlg37.btn_copy_topic.isHidden()
+        sdlg37.close()
+        sdlg37.deleteLater()
+        app.processEvents()
+    except Exception as exc:
+        print('    [37] 异常: %s' % exc)
+    print('[37] 复制主题名：ntfy 可见并复制正确=%s 企微隐藏=%s  %s'
+          % ('是' if ok_copy else '否', '是' if ok_hide37 else '否',
+             'PASS' if (ok_copy and ok_hide37) else 'FAIL'))
+
     # 收尾：把还在跑的线程停干净再退出。
     # 不这么做的话，进程退出时 Qt 会报 "QThread: Destroyed while thread is still
     # running" 并以 0xC0000409 硬退——stdout 缓冲区还没 flush，前面打印的结果
@@ -1882,7 +1912,7 @@ def main():
           and ok_screen_src and ok_evidence and ok_pending
           and ok_canvas and ok_panel and ok_split and ok_iso and ok_frame
           and ok_del31 and ok_prefetch and ok_appear and ok_lock and ok_caps
-          and ok_nohide and ok_avoid
+          and ok_nohide and ok_avoid and ok_copy and ok_hide37
           and log_ok and hint_ok
           and red >= 1 and (bool(serious) or not os.path.exists(VIDEO)))
     print('总体：%s' % ('通过' if ok else '失败'))
