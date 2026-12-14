@@ -32,6 +32,9 @@ AGC 上位机和本程序常常跑在同一台机器、同一块屏上（现场�
 3. 桌面虚线框（ScreenFrame）自己就设了这个亲和性，巡检时必须**跳过**它：
    停掉监测时如果把它一起恢复，拖动边框就会出现在抓屏画面里，帧差会把
    "我在拖框"当成"画面在动"，卡死反而报不出来。
+4. 告警弹窗（AlarmDialog）**必须跳过**：被隐身之后它在任何截图里都只剩
+   一个白框（标题栏在、内容空白），现场当成"白屏弹窗"报障；而这个窗口
+   恰恰是值班要截图留证的。它出现时已经有告警，位置也会避开桌面采集区域。
 """
 
 import ctypes
@@ -76,6 +79,24 @@ def _is_frame(widget):
     try:
         from .screen_frame import ScreenFrame
         return isinstance(widget, ScreenFrame)
+    except Exception:
+        return False
+
+
+def _must_show(widget):
+    """**必须能被看见、被截图**的窗口：告警弹窗。
+
+    对它隐身的代价实测过：一旦设了 WDA_EXCLUDEFROMCAPTURE，任何截图
+    （微信截图、系统截图、PrintScreen）里它都只剩一个白框，标题栏在、
+    内容是白的。现场看到的就是"弹出一个白屏的异常通知"，以为软件坏了
+    ——而这个窗口恰恰是值班要截下来留证的。
+
+    判据那边不会因此被干扰：弹窗只在报警时出现，且位置会避开桌面采集
+    区域（见 AlarmDialog.set_avoid_rects）。
+    """
+    try:
+        from .alarm_dialog import AlarmDialog
+        return isinstance(widget, AlarmDialog)
     except Exception:
         return False
 
@@ -139,7 +160,7 @@ class SelfHider(QObject):
     def _harden(self, w):
         """给一个刚出现的窗口补设隐身。窗口已销毁时静默跳过。"""
         try:
-            if not w.isVisible() or _is_frame(w):
+            if not w.isVisible() or _is_frame(w) or _must_show(w):
                 return
             if not (w.windowFlags() & Qt.Window):
                 return

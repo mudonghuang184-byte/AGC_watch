@@ -183,6 +183,9 @@ DEFAULT_CONFIG = {
         # 关掉它就回到"只报首报，持续期间只在横幅/日志里提示"。
         'repopup': True,
         'webhook': '', 'webhook_kind': 'wecom', 'ntfy_token': '',
+        # 手机通知要不要跟着「下一次报警间隔」重复推：默认不发。
+        # 第一次异常立刻推；持续中只重复弹窗/横幅，免得手机每 5 分钟响一次。
+        'repeat_push': False,
         'cooldown': 300,
     },
     'store': {'dir': 'events', 'save_snapshot': True,

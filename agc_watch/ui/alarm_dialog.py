@@ -15,7 +15,7 @@
 
 import os
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QRect, Qt, Signal
 from PySide6.QtGui import QGuiApplication, QPixmap
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout)
@@ -40,6 +40,7 @@ class AlarmDialog(QDialog):
         self._shot = ''
         self._ev = {}          # 当前展示的事件
         self._placed = False
+        self._avoid = []       # 不能被弹窗压住的屏幕矩形（桌面采集区域）
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 12)
@@ -172,8 +173,15 @@ class AlarmDialog(QDialog):
         self.btn_ack.setFocus()
 
     def _place_once(self):
-        """首次出现放在主屏右上角，不挡住中间的画面区域。只在第一次定位，
-        之后用户自己拖到哪就留在哪。"""
+        """首次出现放在主屏一角，**优先选不压住采集区域的那一角**。
+
+        弹窗不再设"截屏隐身"（见 selfhide._must_show），所以它会真的出现在
+        抓屏画面里。若正压在桌面采集区域上，帧差会以为"画面在动/不动"，
+        文字判据也会读到弹窗上的字——一次报警会连带出一串假告警。
+        所以先问主窗口要"采集区域在屏幕上的实际矩形"，再挑一个不重叠的角。
+
+        只在第一次定位：之后用户自己拖到哪就留在哪。
+        """
         if self._placed:
             return
         self._placed = True
@@ -183,7 +191,39 @@ class AlarmDialog(QDialog):
         g = scr.availableGeometry()
         self.adjustSize()
         w, h = self.size().width(), self.size().height()
-        self.move(g.right() - w - 24, g.top() + 24)
+        gap = 24
+        spots = [QRect(g.right() - w - gap, g.top() + gap, w, h),
+                 QRect(g.right() - w - gap, g.bottom() - h - gap, w, h),
+                 QRect(g.left() + gap, g.top() + gap, w, h),
+                 QRect(g.left() + gap, g.bottom() - h - gap, w, h)]
+        pick = spots[0]
+        for r in spots:
+            if not any(r.intersects(a) for a in self._avoid):
+                pick = r
+                break
+        self.move(pick.left(), pick.top())
+
+    def set_avoid_rects(self, rects):
+        """告诉弹窗哪些屏幕矩形不能被压住（桌面采集区域，全局坐标）。
+
+        传进来的既可能是 QRect，也可能是 (x, y, w, h) 元组——**不能直接
+        QRect(元组)**（PySide6 会当非法构造抛异常，被 except 吞掉后避让就
+        悄悄失效了，实测过）。这里按长度自己拼。
+        """
+        out = []
+        for r in (rects or []):
+            try:
+                if isinstance(r, QRect):
+                    q = QRect(r)
+                elif len(r) >= 4:
+                    q = QRect(int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+                else:
+                    continue
+            except Exception:
+                continue
+            if q.width() > 0 and q.height() > 0:
+                out.append(q)
+        self._avoid = out
 
     # ------------------------------------------------------------------
     def ack(self):

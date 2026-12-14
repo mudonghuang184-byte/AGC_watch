@@ -17,7 +17,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog,
                                QStackedWidget, QTabWidget, QVBoxLayout,
                                QWidget)
 
-from ..config import MIN_COOLDOWN
+from ..alarm.notify import check_url, looks_ntfy, normalize_url
+from ..config import MIN_COOLDOWN, save_config
 from ..source import SOURCE_TYPES
 from ..source.stream import VENDOR_TEMPLATES, probe_stream
 
@@ -40,6 +41,8 @@ class SettingsDialog(QDialog):
         self.cfg = copy.deepcopy(cfg)
         self.autostart = bool(autostart)
         self.cfg_path = cfg_path
+        # 页内「保存」过没有：关闭窗口时主窗口据此决定要不要重读配置
+        self._saved_inline = False
         # 网络流"测试连接"用：线程里探，主线程轮询拿结果（不阻塞模态弹窗）
         self._stream_result = None
         self._stream_timer = QTimer(self)
@@ -277,11 +280,15 @@ class SettingsDialog(QDialog):
 
         row = QHBoxLayout()
         row.setSpacing(6)
-        self.btn_test_stream = QPushButton('测试连接')
-        self.btn_test_stream.setToolTip('按这个地址取几帧，验证能不能连上、分辨率与耗时')
-        self.btn_test_stream.clicked.connect(self._test_stream)
-        row.addWidget(self.btn_test_stream)
         self.lbl_stream_state = _hint('')
+        btn_save_stream = QPushButton('保存')
+        btn_save_stream.setToolTip('把流地址立刻写进配置文件，测完可直接关窗')
+        btn_save_stream.clicked.connect(lambda: self._save_inline(self.lbl_stream_state))
+        self.btn_test_stream = QPushButton('测试连接')
+        self.btn_test_stream.setToolTip('先保存，再按这个地址取几帧，验证能不能连上、分辨率与耗时')
+        self.btn_test_stream.clicked.connect(self._test_stream)
+        row.addWidget(btn_save_stream)
+        row.addWidget(self.btn_test_stream)
         row.addWidget(self.lbl_stream_state, 1)
         lay.addLayout(row)
 
@@ -315,6 +322,8 @@ class SettingsDialog(QDialog):
         if not url:
             self.lbl_stream_state.setText('先填流地址')
             return
+        # 先落盘：测通了这套地址就是可用的，直接关窗不该丢
+        self._save_inline()
         self.btn_test_stream.setEnabled(False)
         self.lbl_stream_state.setText('正在连接…（最长 8 秒，可继续改别的设置）')
         self._stream_result = None
@@ -481,14 +490,33 @@ class SettingsDialog(QDialog):
                                    '新内容覆盖旧内容，不会叠一堆窗口。')
         lay.addWidget(self.ck_repopup)
 
+        # 手机通知和报警间隔的关系：默认"只发首报"。
+        # 弹窗可以反复提醒（人就在电脑前），手机是响铃——5 分钟一次会被直接静音，
+        # 真出事那次反而漏掉。要"和报警间隔一致"就勾这里。
+        self.ck_repeat_push = QCheckBox(
+            '手机/群通知也跟着上面的间隔重复发（持续中的告警）')
+        self.ck_repeat_push.setToolTip(
+            '不勾（默认）：一次异常只发一条手机通知，持续中只在电脑上重复弹窗。\n'
+            '勾上：跟「下一次报警间隔」完全一致，每到一个间隔再发一条。\n'
+            '第一次报警永远是立刻发的，不受这个选项和间隔影响。')
+        lay.addWidget(self.ck_repeat_push)
+
         row = QHBoxLayout()
-        btn_test = QPushButton('发送测试消息')
-        btn_test.clicked.connect(self._test_webhook)
-        row.addWidget(btn_test)
         self.lbl_hook_state = _hint('')
+        btn_save = QPushButton('保存')
+        btn_save.setToolTip('把这一页填的地址/令牌立刻写进配置文件。\n'
+                            '点完可以直接关窗口，不用再点底部的「保存」。')
+        btn_save.clicked.connect(lambda: self._save_inline(self.lbl_hook_state))
+        btn_test = QPushButton('发送测试消息')
+        btn_test.setToolTip('先保存，再发一条测试消息到上面的地址')
+        btn_test.clicked.connect(self._test_webhook)
+        row.addWidget(btn_save)
+        row.addWidget(btn_test)
         row.addWidget(self.lbl_hook_state, 1)
         lay.addLayout(row)
-        lay.addWidget(_hint('企业微信/钉钉地址在群设置里添加机器人后获得；ntfy 用 '
+        lay.addWidget(_hint('点「保存」或「发送测试消息」都会把这一页立刻写进配置文件，'
+                            '填错了不用重来，也不用再点底部的保存。\n'
+                            '企业微信/钉钉地址在群设置里添加机器人后获得；ntfy 用 '
                             'https://ntfy.sh/随机topic（手机装 ntfy App 订阅同一个 topic）。'
                             '发送走独立线程、不走本机代理，网络不通不会卡住监测。'))
         lay.addStretch(1)
@@ -568,6 +596,49 @@ class SettingsDialog(QDialog):
         if path:
             self.ed_logs.setText(path)
 
+    # ------------------------------------------------------------------
+    def saved_inline(self):
+        """窗口内点过「保存」没有：主窗口据此在关窗后重读配置。"""
+        return self._saved_inline
+
+    def _hook_state(self, text, bad=False):
+        """通知页那行状态：正常是灰字，出问题变红——不看着点根本注意不到。"""
+        self.lbl_hook_state.setText(text)
+        self.lbl_hook_state.setStyleSheet(
+            'color:#B3261E;' if bad else '')
+
+    def _save_inline(self, label=None):
+        """把当前填写内容立刻写进配置文件，**不关闭窗口**。
+
+        专门给"填地址 → 点测试 → 顺手关窗"这种用法兜底：以前只有底部「保存」
+        会落盘，测完直接关窗（或点取消）刚填的地址就丢了，下次还得重敲。
+
+        地址填错（少协议、类型和地址对不上）时**不落盘**并当场说明原因：
+        以前这类值会安静地存进去，然后每次告警都发不出去，界面上一点提示都没有。
+        """
+        cfg = self._collect()          # 先把地址规整、类型对齐，再校验
+        n = cfg.get('notify') or {}
+        ok, why = check_url(n.get('webhook', ''), n.get('webhook_kind', ''))
+        if not ok:
+            self._saved_inline = False
+            if label is not None:
+                self._hook_state('地址不能用：%s' % why, bad=True)
+            return False
+        path = self.cfg_path or 'agc_config.json'
+        try:
+            save_config(cfg, path)
+        except (ValueError, OSError) as exc:
+            self._saved_inline = False
+            if label is not None:
+                self._hook_state('保存失败：%s'
+                                 % str(exc).replace('\n', ' ')[:90], bad=True)
+            return False
+        self._saved_inline = True
+        if label is not None:
+            self._hook_state('已保存到配置文件（%s），可以直接关窗'
+                             % time.strftime('%H:%M:%S'))
+        return True
+
     def _on_hook_kind(self):
         """令牌框只在 ntfy 通道显示，其余通道不打扰。"""
         is_ntfy = self.cmb_hook_kind.currentData() == 'ntfy'
@@ -575,24 +646,51 @@ class SettingsDialog(QDialog):
         # QFormLayout 里隐藏控件会自动收起对应 label 行，不用手动处理
 
     def _test_webhook(self):
-        url = self.ed_hook.text().strip()
-        if not url:
+        if not self.ed_hook.text().strip():
             QMessageBox.information(self, '未填写地址', '请先填入 Webhook 地址。')
             return
-        from ..alarm.notify import WebhookChannel
-        kind = self.cmb_hook_kind.currentData()
-        token = self.ed_ntfy_token.text().strip() if kind == 'ntfy' else ''
-        ch = WebhookChannel(url, kind, token=token)
-        ok = ch.send({'level': '测试', 'time': time.strftime('%H:%M:%S'),
-                      'task': '设置对话框', 'kind': 'test',
-                      'text': '这是一条来自 AGC 盯屏守护的测试消息'})
+        # 先落盘再发：测通了就说明这套配置能用，直接关窗也不会丢
+        saved = self._save_inline()
+        cfg = self._collect()
+        n = cfg.get('notify') or {}
+        ok, why = check_url(n.get('webhook', ''), n.get('webhook_kind', ''))
         if not ok:
-            self.lbl_hook_state.setText('发送失败：地址为空')
+            self._hook_state('地址不能用：%s' % why, bad=True)
             return
-        if kind == 'ntfy':
-            self.lbl_hook_state.setText('已提交发送，请到手机 ntfy App 确认是否收到')
+        from ..alarm.notify import WebhookChannel
+        kind = n.get('webhook_kind', 'wecom')
+        ch = WebhookChannel(n.get('webhook', ''), kind,
+                            token=n.get('ntfy_token', ''))
+        started = ch.send({'level': '测试', 'time': time.strftime('%H:%M:%S'),
+                           'task': '设置对话框', 'kind': 'test',
+                           'text': '这是一条来自 AGC 盯屏守护的测试消息'})
+        if not started:
+            self._hook_state('发送失败：地址为空', bad=True)
+            return
+        # 发送在独立线程里，等一拍再回填真实结果：以前只说"已提交"，
+        # 地址错了也照样这么写，等于把失败藏起来了。
+        self._test_ch = ch
+        self._test_saved = saved
+        self._hook_state('已提交，等服务器回应…')
+        QTimer.singleShot(1800, self._test_webhook_result)
+
+    def _test_webhook_result(self):
+        ch = getattr(self, '_test_ch', None)
+        if ch is None:
+            return
+        saved = bool(getattr(self, '_test_saved', False))
+        if ch.sent:
+            tip = ('已发送成功 · 到手机 ntfy App 确认是否收到'
+                   if ch.kind == 'ntfy' else '已发送成功 · 到群里确认是否收到')
+            if saved:
+                self._hook_state('已保存并发送 · ' + tip)
+            else:
+                self._hook_state('已发送成功，但保存失败，关窗后会丢 · ' + tip, bad=True)
+        elif ch.last_error:
+            self._hook_state('发送失败：%s' % ch.last_error, bad=True)
         else:
-            self.lbl_hook_state.setText('已提交发送，请到群里确认是否收到')
+            self._hook_state('已提交，服务器还没回音（网络慢或被拦）。'
+                             '到手机/群里再确认一次；地址和类型没问题就再点一次测试')
 
     # ------------------------------------------------------------------
     def _load(self):
@@ -648,6 +746,7 @@ class SettingsDialog(QDialog):
         self._on_hook_kind()  # 加载后同步令牌框显隐
         self.sp_cooldown.setValue(int(n.get('cooldown', 300)))
         self.ck_repopup.setChecked(bool(n.get('repopup', True)))
+        self.ck_repeat_push.setChecked(bool(n.get('repeat_push', False)))
 
         st = cfg.get('store', {})
         self.ed_events.setText(st.get('dir', 'events'))
@@ -701,11 +800,25 @@ class SettingsDialog(QDialog):
         n['popup'] = self.ck_popup.isChecked()
         n['sound'] = self.ck_sound.isChecked()
         n['tray'] = self.ck_tray.isChecked()
-        n['webhook'] = self.ed_hook.text().strip()
-        n['webhook_kind'] = self.cmb_hook_kind.currentData()
+        url = normalize_url(self.ed_hook.text())
+        kind = self.cmb_hook_kind.currentData()
+        # 地址是 ntfy 主题、类型还留着"企业微信"——这是手机上收不到通知最常见
+        # 的原因（发出去的是企微报文，ntfy 返回 400）。以地址为准当场改回来，
+        # 并把修正后的地址写回输入框，让人看得见。
+        if url and looks_ntfy(url) and kind != 'ntfy':
+            kind = 'ntfy'
+            idx = self.cmb_hook_kind.findData('ntfy')
+            if idx >= 0:
+                self.cmb_hook_kind.setCurrentIndex(idx)
+        if self.ed_hook.text() != url:
+            self.ed_hook.setText(url)
+            self.ed_hook.setCursorPosition(0)
+        n['webhook'] = url
+        n['webhook_kind'] = kind
         n['ntfy_token'] = self.ed_ntfy_token.text().strip()
         n['cooldown'] = self.sp_cooldown.value()
         n['repopup'] = self.ck_repopup.isChecked()
+        n['repeat_push'] = self.ck_repeat_push.isChecked()
 
         st = cfg.setdefault('store', {})
         st['dir'] = self.ed_events.text().strip() or 'events'

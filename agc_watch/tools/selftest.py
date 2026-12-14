@@ -891,6 +891,58 @@ def suite_state_appear_ref():
     return ok
 
 
+def suite_notify():
+    """外部通知：地址规整、地址校验、手机上到底会不会重复响。
+
+    现场两次真事：
+      1. 地址被写成 `ps://ntfy.sh/xxx`（粘贴时前几个字符丢了）、接口类型还留着
+         "企业微信" —— 发出去是企微报文，ntfy 返回 400，手机一条也收不到，
+         而界面上没有任何提示；
+      2. 异常持续时每 5 分钟推一次手机，值班第一个动作就是把通知关掉，
+         真出事那次反而漏掉。所以默认"只发首报"。
+    """
+    from ..alarm.notify import (Notifier, WebhookChannel, check_url,
+                                normalize_url)
+
+    ok_url = (normalize_url('https://ntfy.sh/agc-x1') == 'https://ntfy.sh/agc-x1'
+              and normalize_url('ps://ntfy.sh/agc-x1') == 'https://ntfy.sh/agc-x1'
+              and normalize_url('ntfy.sh/agc-x1') == 'https://ntfy.sh/agc-x1'
+              and normalize_url('  https://ntfy.sh/agc-x1\n') == 'https://ntfy.sh/agc-x1'
+              and normalize_url('') == '')
+
+    ok_check = (check_url('', 'wecom') == (True, '')
+                and check_url('https://ntfy.sh/agc-x1', 'ntfy')[0]
+                and not check_url('https://ntfy.sh/', 'ntfy')[0]
+                and not check_url('https://ntfy.sh/agc-x1', 'wecom')[0]
+                and not check_url('ftp://foo', 'generic')[0])
+
+    ev = {'level': '严重', 'time': '10:00:00', 'task': '区域 2', 'kind': 'freeze',
+          'text': '数据连续 121 秒无变化', 'shot': 'C:/secret/x.jpg'}
+    n = Notifier({'notify': {'webhook': 'https://ntfy.sh/agc-x1',
+                             'webhook_kind': 'ntfy'}})
+    # 首报必发；持续中默认不发；勾上 repeat_push 才跟报警间隔一致
+    ok_first = n.notify(ev) is True
+    ok_repeat = n.notify(dict(ev, repeat=True)) is False
+    n.repeat_push = True
+    ok_repeat_on = n.notify(dict(ev, repeat=True)) is True
+    ok_recover = n.notify(dict(ev, level='恢复')) is False
+
+    payload = WebhookChannel('https://ntfy.sh/agc-x1', 'ntfy')._payload({
+        'level': '严重', 'task': 't', 'text': 'x', 'shot': 'C:/secret/x.jpg'})
+    ok_noshot = 'secret' not in str(payload) and 'shot' not in payload
+
+    ok = (ok_url and ok_check and ok_first and ok_repeat and ok_repeat_on
+          and ok_recover and ok_noshot)
+    print('%-22s 地址规整=%s 地址校验=%s 首报=%s 持续不重推=%s 勾选后重推=%s '
+          '恢复不发=%s 无截图泄漏=%s  %s'
+          % ('20 外部通知通道', '是' if ok_url else '否',
+             '是' if ok_check else '否', '是' if ok_first else '否',
+             '是' if ok_repeat else '否', '是' if ok_repeat_on else '否',
+             '是' if ok_recover else '否', '是' if ok_noshot else '否',
+             'PASS' if ok else 'FAIL'))
+    return ok
+
+
 def main():
     screen = FakeScreen()
     T_s, D = 5.0, 120.0
@@ -949,6 +1001,7 @@ def main():
     all_ok &= suite_ocr()
     all_ok &= suite_slowbeat()
     all_ok &= suite_static_and_timing()
+    all_ok &= suite_notify()
 
     print('-' * 110)
     ms = bench(FreezeJudge('bench', T_s=T_s, D=D), screen)

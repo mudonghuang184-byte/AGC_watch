@@ -333,8 +333,93 @@ class MainWindow(QMainWindow):
 
         self.status_left = QLabel('状态：未开始')
         self.status_right = QLabel('采集：—')
+        # 外部通知（手机/群机器人）的实际发送结果。以前发失败只写在通知模块的
+        # 一个变量里，界面上什么都看不到：现场"手机一直没响"，却查不出是地址
+        # 填错、类型选错还是网络不通。这里常驻一行，失败就变红并在日志留痕。
+        self.status_notify = QLabel('')
+        self.status_notify.setToolTip('外部通知的发送情况（点「设置 → 通知」配置）')
         self.statusBar().addWidget(self.status_left)
+        self.statusBar().addPermanentWidget(self.status_notify)
         self.statusBar().addPermanentWidget(self.status_right)
+        self._notify_seen = (0, '')      # (已发送条数, 最近错误)：变化才提示
+        self._notify_warn_ts = 0.0
+        self._notify_timer = QTimer(self)
+        self._notify_timer.setInterval(3000)
+        self._notify_timer.timeout.connect(self._watch_notify)
+        self._notify_timer.start()
+        self._refresh_notify_status()
+
+    # ------------------------------------------------------------------
+    def _refresh_notify_status(self):
+        """状态栏那格"外部通知"：未配置 / 已发 N 条 / 失败原因。"""
+        wh = self.notifier.webhook
+        if not wh.enabled():
+            self.status_notify.setText('外部通知：未配置')
+            self.status_notify.setStyleSheet('color:#8A8F98;')
+        elif wh.last_error:
+            self.status_notify.setText('外部通知：失败（%s）' % wh.last_error[:46])
+            self.status_notify.setStyleSheet('color:#D24B4A;font-weight:600;')
+        else:
+            self.status_notify.setText('外部通知：已发 %d 条' % wh.sent)
+            self.status_notify.setStyleSheet(
+                'color:#2E9E5B;' if wh.sent else 'color:#8A8F98;')
+
+    def _watch_notify(self):
+        """盯一眼外部通知的发送结果：失败要在界面上看得见。
+
+        发送在独立线程里，异常只落在 webhook.last_error 上——不在这里捞出来，
+        现场就是"手机一直不响，软件一声不吭"。同一类错误 60 秒内只提示一次，
+        免得网络断了以后日志被刷爆。
+        """
+        try:
+            wh = self.notifier.webhook
+            now = (int(wh.sent), wh.last_error or '')
+            if now == self._notify_seen:
+                return
+            old_err = self._notify_seen[1]
+            self._notify_seen = now
+            self._refresh_notify_status()
+            if now[1] and now[1] != old_err and time.time() - self._notify_warn_ts > 60:
+                self._notify_warn_ts = time.time()
+                text = '外部通知发送失败：%s（设置 → 通知 里核对地址/接口类型）' % now[1]
+                self._record({'time': time.strftime('%H:%M:%S'), 'level': '警告',
+                              'task': '外部通知', 'shot': '', 'text': text[:180]})
+                self._banner(text[:150], warn=True)
+        except Exception:
+            pass
+
+    def _desk_region_rects(self):
+        """桌面采集区域在屏幕上的实际矩形（全局坐标）。
+
+        ROI 存的是 0~1 的整屏比例，乘屏幕几何就是真实位置。告警弹窗不再
+        设"截屏隐身"（它必须能被看见、被截图），所以要先知道不能压住哪儿。
+        """
+        try:
+            if current_scope(self.cfg) != SCOPE_DESK:
+                return []
+            scr = QApplication.primaryScreen()
+            if scr is None:
+                return []
+            g = scr.geometry()
+            out = []
+            for t in active_tasks(self.cfg):
+                if not t.get('enabled', True):
+                    continue
+                regs = t.get('regions') or []
+                if not regs and t.get('rect'):
+                    regs = [{'rect': t.get('rect')}]
+                for reg in regs:
+                    rect = reg.get('rect') if isinstance(reg, dict) else reg
+                    if not rect or len(rect) < 4:
+                        continue
+                    x, y, w, h = [float(v) for v in rect[:4]]
+                    out.append((int(g.left() + x * g.width()),
+                                int(g.top() + y * g.height()),
+                                max(1, int(w * g.width())),
+                                max(1, int(h * g.height()))))
+            return out
+        except Exception:
+            return []
 
     @staticmethod
     def _toolbar_gap():
@@ -2660,6 +2745,7 @@ class MainWindow(QMainWindow):
             me = self._ack_key(ev)
             others = self._pending_list(exclude=me)
             total = len(self._pending)
+            self.alarm_dlg.set_avoid_rects(self._desk_region_rects())
             self.alarm_dlg.set_pending(others, total=total)
             self.alarm_dlg.show_alarm(ev, pm)
 
@@ -2742,6 +2828,13 @@ class MainWindow(QMainWindow):
         dlg = SettingsDialog(self.cfg, autostart=self._autostart_exists(),
                              cfg_path=self.cfg_path, parent=self)
         if dlg.exec() != QDialog.Accepted:
+            # 窗口里点过页内的「保存」：磁盘已经更新，但 self.cfg 还是旧的。
+            # 不在这里接回来，运行中的通知仍会用旧地址——"测试通过、真告警发不出去"。
+            if dlg.saved_inline():
+                self.cfg = load_config(self.cfg_path)
+                self.notifier.set_config(self.cfg)
+                self._refresh_capture_panel()
+                self._toast('设置已保存')
             return
         old_type = (self.cfg.get('source') or {}).get('type')
         old_smode = ((self.cfg.get('source') or {}).get('screen') or {}).get('mode')

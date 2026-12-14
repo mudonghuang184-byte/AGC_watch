@@ -40,6 +40,48 @@ def build_text(event, host='AGC 盯屏守护'):
 _NTFY_PRIORITY = {'严重': 5, '警告': 4, '测试': 3}
 
 
+def normalize_url(url):
+    """把填进来的地址规整成能发出去的样子。
+
+    现场踩过两种写法，以前都是**静默失败**（手机上一直收不到、界面上没动静）：
+        ntfy.sh/agc-xxxx    少了协议 —— urllib 抛 unknown url type
+        ps://ntfy.sh/agc-xx 协议被吃掉/写坏 —— 同上
+    后者只要 `://` 后面那截像个主机名，就按 https 补回来（粘贴时最容易丢字符）。
+    """
+    u = ''.join(str(url or '').split())      # 去掉空白与换行
+    if not u:
+        return ''
+    if u.startswith('//'):
+        return 'https:' + u
+    if '://' not in u:
+        return 'https://' + u.lstrip('/')
+    scheme, rest = u.split('://', 1)
+    if scheme.lower() in ('http', 'https'):
+        return u
+    if rest and '.' in rest.split('/')[0]:
+        return 'https://' + rest
+    return u
+
+
+def check_url(url, kind=''):
+    """地址能不能用。返回 (是否可用, 说明)。留空算可用（=不发外部通知）。"""
+    u = normalize_url(url)
+    if not u:
+        return True, ''
+    p = urllib.parse.urlsplit(u)
+    if p.scheme not in ('http', 'https'):
+        return False, '地址要以 http:// 或 https:// 开头'
+    if not p.netloc:
+        return False, '地址缺少服务器名'
+    host = p.netloc.lower()
+    parts = [x for x in p.path.split('/') if x]
+    if 'ntfy' in host and kind and kind != 'ntfy':
+        return False, '这是 ntfy 主题地址，接口类型要选「ntfy 手机推送（免费）」'
+    if kind == 'ntfy' and not parts:
+        return False, 'ntfy 地址要带 topic，例如 https://ntfy.sh/agc-xxxx'
+    return True, ''
+
+
 def _ntfy_payload(event):
     """把告警事件转成 ntfy 的 JSON body。
 
@@ -56,9 +98,22 @@ def _ntfy_payload(event):
     }
 
 
+def looks_ntfy(url):
+    """地址看起来是不是 ntfy 主题（公共实例，或自建域名里带 ntfy）。
+
+    用来兜一个现场高频错误：地址填了 ntfy 主题、接口类型还留着"企业微信"，
+    发出去的是企微报文，ntfy 直接 400，手机一条也收不到。
+    """
+    try:
+        p = urllib.parse.urlsplit(normalize_url(url))
+    except Exception:
+        return False
+    return 'ntfy' in (p.netloc or '').lower()
+
+
 class WebhookChannel(object):
     def __init__(self, url='', kind='wecom', timeout=6.0, token=''):
-        self.url = (url or '').strip()
+        self.url = normalize_url(url)
         self.kind = kind or 'wecom'
         self.timeout = timeout
         self.token = (token or '').strip()
@@ -71,7 +126,7 @@ class WebhookChannel(object):
 
     # ------------------------------------------------------------------
     def set_config(self, url, kind, token=''):
-        self.url = (url or '').strip()
+        self.url = normalize_url(url)
         self.kind = kind or 'wecom'
         self.token = (token or '').strip()
 
@@ -174,13 +229,23 @@ def _split_ntfy_url(url):
 
 
 class Notifier(object):
-    """统一入口：界面从 cfg 构造，收到事件调 notify()。"""
+    """统一入口：界面从 cfg 构造，收到事件调 notify()。
+
+    **间隔口径（和"下一次报警间隔"的关系）**：
+    · 异常第一次出现 —— 判据刚成立那一刻立刻发，不等任何间隔；
+    · 同一条异常还在持续 —— 弹窗按「下一次报警间隔」重复（界面的事），
+      手机通知默认**不重复**（repeat_push=False），否则 5 分钟一次响铃，
+      值班第一个动作就是把通知关掉；需要的话在设置里勾上，也就是"和告警
+      间隔一致"；
+    · 恢复 —— 不单独推（保持原样），界面上横幅和托盘会转绿。
+    """
 
     def __init__(self, cfg=None):
         self.webhook = WebhookChannel()
         self.sound = True
         self.popup = True
         self.tray = True
+        self.repeat_push = False
         if cfg:
             self.set_config(cfg)
 
@@ -189,12 +254,16 @@ class Notifier(object):
         self.popup = bool(n.get('popup', True))
         self.sound = bool(n.get('sound', True))
         self.tray = bool(n.get('tray', True))
+        self.repeat_push = bool(n.get('repeat_push', False))
         self.webhook.set_config(n.get('webhook', ''), n.get('webhook_kind', 'wecom'),
                                 n.get('ntfy_token', ''))
 
     def notify(self, event):
         """只负责"发出去"；界面内的弹窗、声音、托盘由 MainWindow 处理。"""
         if event.get('level') in ('信息', '恢复'):
+            return False
+        if event.get('repeat') and not self.repeat_push:
+            # 持续中的重复提醒只走弹窗/横幅，不再占手机的响铃
             return False
         return self.webhook.send(event)
 

@@ -1815,6 +1815,45 @@ def main():
              '是' if ext_text_ok else '否', '是' if ext_page_ok else '否',
              '是' if stream_page_ok else '否', 'PASS' if ok_caps else 'FAIL'))
 
+    # 36 告警弹窗：**不参与截屏隐身**，且要自己避开桌面采集区域。
+    #   以前所有窗口（含弹窗）都被设了 WDA_EXCLUDEFROMCAPTURE，任何截图里
+    #   弹窗只剩一个白框（标题栏在、内容白），现场报的就是"白屏的异常通知"。
+    #   它一旦不再隐身，就可能压住被判定的画面，所以位置要避开采集区域。
+    from ..ui.alarm_dialog import AlarmDialog as _AlarmDlg
+    from ..ui.selfhide import SelfHider as _SelfHider
+    ok_nohide = ok_avoid = False
+    try:
+        h36 = _SelfHider(win)
+        h36.start()
+        adv = _AlarmDlg()
+        adv.show_alarm({'level': '严重', 'time': '09:00:00', 'task': '区域 1',
+                        'kind': 'freeze', 'text': '冒烟：弹窗不该被隐身'})
+        app.processEvents()
+        h36._harden(adv)                 # 主动再试一次：必须跳过它
+        ok_nohide = int(adv.winId()) not in h36._applied and adv.isVisible()
+        adv.hide()
+        adv.deleteLater()
+        h36.stop()
+        h36.deleteLater()
+
+        scr36 = app.primaryScreen().availableGeometry()
+        avoid36 = (scr36.right() - 600, scr36.top(), 600, 600)   # 右上角被采集区占住
+        adv2 = _AlarmDlg()
+        adv2.set_avoid_rects([avoid36])
+        adv2.show_alarm({'level': '严重', 'time': '09:00:01', 'task': '区域 1',
+                         'kind': 'freeze', 'text': '冒烟：避开采集区'})
+        app.processEvents()
+        r36 = QRect(adv2.x(), adv2.y(), adv2.width(), adv2.height())
+        ok_avoid = not r36.intersects(QRect(*avoid36))
+        adv2.hide()
+        adv2.deleteLater()
+        app.processEvents()
+    except Exception as exc:
+        print('    [36] 异常: %s' % exc)
+    print('[36] 告警弹窗：不被截屏隐身=%s 避开采集区=%s  %s'
+          % ('是' if ok_nohide else '否', '是' if ok_avoid else '否',
+             'PASS' if (ok_nohide and ok_avoid) else 'FAIL'))
+
     # 收尾：把还在跑的线程停干净再退出。
     # 不这么做的话，进程退出时 Qt 会报 "QThread: Destroyed while thread is still
     # running" 并以 0xC0000409 硬退——stdout 缓冲区还没 flush，前面打印的结果
@@ -1843,6 +1882,7 @@ def main():
           and ok_screen_src and ok_evidence and ok_pending
           and ok_canvas and ok_panel and ok_split and ok_iso and ok_frame
           and ok_del31 and ok_prefetch and ok_appear and ok_lock and ok_caps
+          and ok_nohide and ok_avoid
           and log_ok and hint_ok
           and red >= 1 and (bool(serious) or not os.path.exists(VIDEO)))
     print('总体：%s' % ('通过' if ok else '失败'))

@@ -1,5 +1,5 @@
 {
-  "version": 8,
+  "version": 9,
   "canvas": {
     "w": 1920,
     "h": 1080
@@ -85,7 +85,12 @@
           "expect": "投入",
           "D": 30,
           "ref": "",
-          "ref_threshold": 0.25
+          "ref_threshold": 0.25,
+          "base": null,
+          "base_img": "",
+          "appear_threshold": 0.35,
+          "use_ref": false,
+          "hint_keyword": ""
         },
         "text": {
           "on": true,
@@ -106,8 +111,10 @@
     "sound": true,
     "tray": true,
     "repopup": true,
-    "webhook": "",
-    "webhook_kind": "wecom",
+    "webhook": "https://ntfy.sh/agc-test-8k3m9p2x",
+    "webhook_kind": "ntfy",
+    "ntfy_token": "",
+    "repeat_push": false,
     "cooldown": 300
   },
   "store": {
