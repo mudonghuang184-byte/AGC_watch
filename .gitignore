@@ -12,6 +12,10 @@ __pycache__/
 *.swp
 
 # ---- 运行产物（本机值守时生成，不进仓库）----
+agc_config.json
+agc_config.json.bak
+agc_config.json.lock
+.agc_config.json.*.tmp
 events/
 logs/
 shots/
@@ -19,7 +23,8 @@ shots/
 
 # ---- 测试素材与大文件 ----
 tests_data/
-templates/base_*.png
+templates/*.png
+!templates/_demo_state_ref.png
 _backup_ui_*/
 _backup_ocr_*.py
 _tmp_*.py
