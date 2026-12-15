@@ -10,4 +10,4 @@
     tools.selftest 合成画面自测（含混叠反例）
 """
 
-__version__ = '0.1.0'
+__version__ = '1.0.0'      # 初版（2026-12-15）：首个对外分发基线，见 CHANGELOG.md

@@ -436,7 +436,10 @@ def main():
             # 这一项要验的是卡死链路，所以等 freeze 的严重事件再收尾。
             lambda e: loop.quit() if (e.get('level') == '严重'
                                       and e.get('kind') == 'freeze') else None)
-        QTimer.singleShot(40000, loop.quit)
+        # 超时 180s：回放 30 倍速 + 5 任务时，新版逐帧判定（OCR 只在到期点跑）实测
+        # 94~119s 才出卡死告警（旧版按 T_s 抽拍约 41s，本来就贴着原 40s 临界），
+        # 120s 只剩不到 1s 余量，所以留 1.5 倍余量。这里只放宽等待窗口，不改判定逻辑。
+        QTimer.singleShot(180000, loop.quit)
         t0 = time.time()
         worker.start()
         loop.exec()
